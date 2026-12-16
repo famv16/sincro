@@ -3001,7 +3001,7 @@ fn main() -> eframe::Result {
                 app.open_srt(path);
             }
             if let Some(audio) = initial_audio {
-                app.open_audio(audio);
+                app.open_media(audio);
             }
             Ok(Box::new(app))
         }),
