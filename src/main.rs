@@ -2306,9 +2306,16 @@ impl App {
                             ],
                             Stroke::new(1.5, dim()),
                         );
+                        let body_font = ui
+                            .style()
+                            .text_styles
+                            .get(&egui::TextStyle::Body)
+                            .cloned()
+                            .unwrap_or_else(|| egui::FontId::proportional(13.0));
+                        let row_h = ui.ctx().fonts_mut(|f| f.row_height(&body_font)).max(12.0);
                         let edit_rect = egui::Rect::from_min_max(
-                            egui::pos2(srect.left() + 34.0, cy - 12.0),
-                            egui::pos2(srect.right() - 30.0, cy + 12.0),
+                            egui::pos2(srect.left() + 34.0, cy - row_h * 0.5),
+                            egui::pos2(srect.right() - 30.0, cy + row_h * 0.5),
                         );
                         let mut edit_ui = ui.new_child(
                             egui::UiBuilder::new()
@@ -5483,7 +5490,48 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Wayland compositors (niri) do not export the configured cursor theme to
+/// clients; winit then falls back to the default theme and the resize cursor
+/// looks different from other apps. Read the GTK cursor settings when the
+/// environment does not carry them.
+fn ensure_cursor_theme() {
+    if std::env::var_os("XCURSOR_THEME").is_none()
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let home = PathBuf::from(home);
+        for rel in [".config/gtk-4.0/settings.ini", ".config/gtk-3.0/settings.ini"] {
+            let ini = home.join(rel);
+            let Ok(text) = std::fs::read_to_string(&ini) else {
+                continue;
+            };
+            let mut found = false;
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(v) = line.strip_prefix("gtk-cursor-theme-name=") {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        // SAFETY: called before any thread is spawned.
+                        unsafe { std::env::set_var("XCURSOR_THEME", v) };
+                        found = true;
+                    }
+                } else if let Some(v) = line.strip_prefix("gtk-cursor-theme-size=")
+                    && std::env::var_os("XCURSOR_SIZE").is_none()
+                {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        unsafe { std::env::set_var("XCURSOR_SIZE", v) };
+                    }
+                }
+            }
+            if found {
+                break;
+            }
+        }
+    }
+}
+
 fn main() -> eframe::Result {
+    ensure_cursor_theme();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(|a| a == "align").unwrap_or(false) {
         if let Err(err) = run_cli(&args[1..]) {
