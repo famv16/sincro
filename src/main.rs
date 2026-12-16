@@ -1876,19 +1876,6 @@ impl App {
         // ---- cabecera ----
         ui.horizontal(|ui| {
             ui.label(RichText::new("Proyectos").font(bold(24.0)).color(text()));
-            if ui.available_width() > 700.0 {
-                ui.add_space(2.0);
-                ui.vertical(|ui| {
-                    ui.add_space(9.0);
-                    ui.label(
-                        RichText::new(
-                            "Elegí un proyecto para editar sus subtítulos, o creá uno nuevo con tu SRT y tu audio o video.",
-                        )
-                        .size(13.0)
-                        .color(muted()),
-                    );
-                });
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(
@@ -1913,6 +1900,19 @@ impl App {
                     .clicked()
                 {
                     self.view = View::Settings;
+                }
+                ui.add_space(4.0);
+                if ui.available_width() > 160.0 {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Elegí un proyecto para editar sus subtítulos, o creá uno nuevo con tu SRT y tu audio o video.",
+                            )
+                            .size(12.5)
+                            .color(muted()),
+                        )
+                        .truncate(),
+                    );
                 }
             });
         });
