@@ -4,20 +4,22 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use eframe::egui;
-use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke};
+use egui::{
+    Align2, Color32, CornerRadius, FontFamily, FontId, RichText, Sense, Stroke, ViewportCommand,
+};
 
 use sincro::audio::{compute_peaks, load_mono_16k};
 use sincro::domain::aligner::{AlignStats, align_srt_with_words};
-use sincro::domain::edit::{delete_cue, merge_with_next, split_cue};
+use sincro::domain::edit::{delete_cue, merge_with_next, move_cue, split_cue};
 use sincro::domain::srt::{SrtCue, SrtFile, ms_to_timestamp, parse_srt, serialize_srt};
+use sincro::domain::vtt::serialize_vtt;
+use sincro::gemini::generate_srt;
 use sincro::player::Player;
+use sincro::settings::{
+    RecentEntry, Settings, load_recent, load_settings, save_recent, save_settings, upsert_recent,
+};
 use sincro::whisper::{DEFAULT_MODEL, ensure_model, transcribe_words};
 
-const BG: Color32 = Color32::from_rgb(12, 14, 20);
-const PANEL: Color32 = Color32::from_rgb(21, 24, 33);
-const CARD: Color32 = Color32::from_rgb(21, 24, 33);
-const CARD_ACTIVE: Color32 = Color32::from_rgb(27, 31, 51);
-const BORDER: Color32 = Color32::from_rgb(37, 42, 59);
 const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
 const ACCENT_HOVER: Color32 = Color32::from_rgb(129, 140, 248);
 const TEXT: Color32 = Color32::from_rgb(241, 245, 249);
@@ -26,22 +28,90 @@ const DIM: Color32 = Color32::from_rgb(100, 116, 139);
 const WARN: Color32 = Color32::from_rgb(245, 158, 11);
 const OK: Color32 = Color32::from_rgb(52, 211, 153);
 const BAD: Color32 = Color32::from_rgb(248, 113, 113);
+const BORDER: Color32 = Color32::from_rgb(37, 42, 59);
 const WAVE_BASE: Color32 = Color32::from_rgb(59, 69, 89);
 const WAVE_PLAYED: Color32 = Color32::from_rgb(99, 102, 241);
 const WAVE_REGION: Color32 = Color32::from_rgb(199, 210, 254);
 const PLAYHEAD: Color32 = Color32::from_rgb(248, 113, 113);
 
-fn apply_theme(ctx: &egui::Context) {
+fn glass(transparent: bool, r: u8, g: u8, b: u8, alpha: u8) -> Color32 {
+    if transparent {
+        Color32::from_rgba_unmultiplied(r, g, b, alpha)
+    } else {
+        Color32::from_rgb(r, g, b)
+    }
+}
+
+fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut add = |name: &str, bytes: &'static [u8]| {
+        fonts.font_data.insert(
+            name.to_owned(),
+            Arc::new(egui::FontData::from_static(bytes)),
+        );
+    };
+    add(
+        "inter-medium",
+        include_bytes!("../assets/fonts/Inter-Medium.ttf"),
+    );
+    add(
+        "inter-regular",
+        include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+    );
+    add(
+        "inter-semibold",
+        include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+    );
+    add(
+        "inter-bold",
+        include_bytes!("../assets/fonts/Inter-Bold.ttf"),
+    );
+    add(
+        "jbm",
+        include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+    );
+    add(
+        "jbm-medium",
+        include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"),
+    );
+
+    if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+        list.insert(0, "inter-medium".to_owned());
+    }
+    if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
+        list.insert(0, "jbm".to_owned());
+    }
+    fonts.families.insert(
+        FontFamily::Name("bold".into()),
+        vec![
+            "inter-bold".to_owned(),
+            "inter-semibold".to_owned(),
+            "inter-medium".to_owned(),
+        ],
+    );
+    fonts.families.insert(
+        FontFamily::Name("regular".into()),
+        vec!["inter-regular".to_owned(), "inter-medium".to_owned()],
+    );
+    ctx.set_fonts(fonts);
+}
+
+fn apply_theme(ctx: &egui::Context, transparent: bool) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = PANEL;
-    visuals.window_fill = PANEL;
+    visuals.panel_fill = glass(transparent, 21, 24, 33, 236);
+    visuals.window_fill = glass(transparent, 19, 22, 31, 248);
+    visuals.extreme_bg_color = glass(transparent, 14, 16, 24, 220);
     visuals.override_text_color = Some(TEXT);
     visuals.selection.bg_fill = ACCENT;
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 34, 48);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(30, 34, 48);
+    visuals.widgets.inactive.bg_fill = glass(transparent, 30, 34, 48, 200);
+    visuals.widgets.inactive.weak_bg_fill = glass(transparent, 30, 34, 48, 200);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.hovered.bg_fill = CARD_ACTIVE;
-    visuals.widgets.hovered.weak_bg_fill = CARD_ACTIVE;
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 46, 68);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 46, 68);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_HOVER);
     visuals.widgets.active.bg_fill = ACCENT;
     visuals.widgets.active.weak_bg_fill = ACCENT;
@@ -49,7 +119,202 @@ fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
     visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.window_stroke = Stroke::new(1.0, BORDER);
     ctx.set_visuals(visuals);
+}
+
+fn card_frame(transparent: bool) -> egui::Frame {
+    egui::Frame::new()
+        .fill(glass(transparent, 21, 24, 33, 225))
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(70),
+        })
+}
+
+fn draw_logo(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same((size * 0.28) as u8), ACCENT);
+    let heights = [0.34, 0.62, 0.9, 0.58, 0.36];
+    let w = size * 0.09;
+    for (i, h) in heights.iter().enumerate() {
+        let x = rect.left() + size * (0.18 + i as f32 * 0.155);
+        let hh = size * 0.62 * h;
+        let r = egui::Rect::from_center_size(
+            egui::pos2(x + w * 0.5, rect.center().y),
+            egui::vec2(w, hh),
+        );
+        p.rect_filled(
+            r,
+            CornerRadius::same((w * 0.5) as u8),
+            Color32::from_rgb(238, 242, 255),
+        );
+    }
+}
+
+fn window_button(ui: &mut egui::Ui, glyph: &str, close: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 22.0), Sense::click());
+    let hovered = resp.hovered();
+    let bg = if close && hovered {
+        Color32::from_rgb(220, 60, 60)
+    } else if hovered {
+        Color32::from_rgb(40, 46, 68)
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(12.0),
+        if close && hovered {
+            Color32::WHITE
+        } else {
+            MUTED
+        },
+    );
+    resp.clicked()
+}
+
+fn draw_waveform(
+    ui: &mut egui::Ui,
+    peaks: &[f32],
+    duration: f64,
+    pos: f64,
+    region: Option<(f64, f64)>,
+    view: (f64, f64),
+) -> egui::Response {
+    let width = ui.available_width();
+    let height = 132.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    let painter = ui.painter_at(rect);
+
+    let mid = rect.center().y;
+    painter.line_segment(
+        [egui::pos2(rect.left(), mid), egui::pos2(rect.right(), mid)],
+        Stroke::new(1.0, BORDER),
+    );
+
+    let dur = duration.max(0.001);
+    let span = (view.1 - view.0).max(0.001);
+    let bar_w = 3.0;
+    let pitch = 6.0;
+    let max_half = height * 0.5 - 16.0;
+    let cols = ((width - 8.0) / pitch).floor().max(1.0) as usize;
+    let inner_left = rect.left() + 4.0;
+    let plot_w = (width - 8.0).max(1.0);
+    let time_to_x = |t: f64| inner_left + ((t - view.0) / span).clamp(0.0, 1.0) as f32 * plot_w;
+
+    // region frame
+    if let Some((a, b)) = region {
+        if b >= view.0 && a <= view.1 {
+            let x1 = time_to_x(a);
+            let x2 = time_to_x(b).max(x1 + 2.0);
+            let r = egui::Rect::from_min_max(
+                egui::pos2(x1, rect.top() + 4.0),
+                egui::pos2(x2, rect.bottom() - 22.0),
+            );
+            painter.rect_filled(
+                r,
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(99, 102, 241, 26),
+            );
+            painter.rect_stroke(
+                r,
+                CornerRadius::same(6),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(165, 180, 252, 150)),
+                egui::StrokeKind::Middle,
+            );
+        }
+    }
+
+    // bars
+    for c in 0..cols {
+        let t = (c as f32 + 0.5) / cols as f32;
+        let time_s = view.0 + t as f64 * span;
+        let peak_idx =
+            ((time_s / dur * peaks.len() as f64) as usize).min(peaks.len().saturating_sub(1));
+        let amp = peaks.get(peak_idx).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let half = (amp * max_half).max(2.0);
+        let x = inner_left + c as f32 * pitch;
+        let in_region = region.is_some_and(|(a, b)| time_s >= a && time_s <= b);
+        let color = if in_region {
+            WAVE_REGION
+        } else if time_s <= pos {
+            WAVE_PLAYED
+        } else {
+            WAVE_BASE
+        };
+        let r =
+            egui::Rect::from_min_max(egui::pos2(x, mid - half), egui::pos2(x + bar_w, mid + half));
+        painter.rect_filled(r, CornerRadius::same(2), color);
+    }
+
+    // time ticks with a nice step
+    let raw = span / 5.0;
+    let steps = [
+        0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0,
+    ];
+    let step = steps.iter().copied().find(|s| *s >= raw).unwrap_or(600.0);
+    let mut t = (view.0 / step).ceil() * step;
+    while t <= view.1 + 1e-6 {
+        let x = time_to_x(t);
+        painter.line_segment(
+            [
+                egui::pos2(x, rect.bottom() - 16.0),
+                egui::pos2(x, rect.bottom() - 4.0),
+            ],
+            Stroke::new(1.0, Color32::from_rgb(35, 40, 56)),
+        );
+        let label = if step < 1.0 {
+            format!("{:.1}s", t)
+        } else {
+            format!("{:.0}:{:02}", (t / 60.0) as i64, (t % 60.0) as i32)
+        };
+        painter.text(
+            egui::pos2(x, rect.bottom() - 2.0),
+            Align2::CENTER_BOTTOM,
+            label,
+            FontId::monospace(10.0),
+            DIM,
+        );
+        t += step;
+    }
+
+    // playhead
+    if pos >= view.0 && pos <= view.1 {
+        let px = time_to_x(pos);
+        painter.line_segment(
+            [
+                egui::pos2(px, rect.top()),
+                egui::pos2(px, rect.bottom() - 16.0),
+            ],
+            Stroke::new(2.0, PLAYHEAD),
+        );
+        let pill = egui::Rect::from_center_size(
+            egui::pos2(
+                px.clamp(rect.left() + 36.0, rect.right() - 36.0),
+                rect.top() + 14.0,
+            ),
+            egui::vec2(66.0, 16.0),
+        );
+        painter.rect_filled(pill, CornerRadius::same(8), Color32::from_black_alpha(215));
+        painter.text(
+            pill.center(),
+            Align2::CENTER_CENTER,
+            ms_to_timestamp((pos * 1000.0) as i64),
+            FontId::monospace(10.0),
+            Color32::from_rgb(254, 202, 202),
+        );
+    }
+
+    response
 }
 
 enum Msg {
@@ -61,6 +326,7 @@ enum Msg {
 struct App {
     srt: Option<SrtFile>,
     path: Option<PathBuf>,
+    srt_source: Option<PathBuf>,
     audio: Option<PathBuf>,
     samples: Option<Arc<Vec<f32>>>,
     peaks: Vec<f32>,
@@ -68,6 +334,7 @@ struct App {
     player: Option<Player>,
     local_pos: f64,
     loop_enabled: bool,
+    zoom: f32,
     warnings: Vec<String>,
     selected: Option<usize>,
     status: String,
@@ -77,13 +344,24 @@ struct App {
     rx: Option<Receiver<Msg>>,
     undo: Vec<Vec<SrtCue>>,
     redo: Vec<Vec<SrtCue>>,
+    settings: Settings,
+    applied_transparent: bool,
+    recent: Vec<RecentEntry>,
+    show_settings: bool,
+    show_gemini: bool,
+    gemini_lyrics: String,
+    gemini_busy: bool,
+    gemini_rx: Option<Receiver<Result<String, String>>>,
 }
 
 impl Default for App {
     fn default() -> Self {
+        let settings = load_settings();
+        let recent = load_recent();
         Self {
             srt: None,
             path: None,
+            srt_source: None,
             audio: None,
             samples: None,
             peaks: Vec::new(),
@@ -91,6 +369,7 @@ impl Default for App {
             player: None,
             local_pos: 0.0,
             loop_enabled: false,
+            zoom: 1.0,
             warnings: Vec::new(),
             selected: None,
             status: "Abrí un archivo .SRT para empezar".to_string(),
@@ -100,11 +379,35 @@ impl Default for App {
             rx: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            applied_transparent: settings.transparent_window,
+            settings,
+            recent,
+            show_settings: false,
+            show_gemini: false,
+            gemini_lyrics: String::new(),
+            gemini_busy: false,
+            gemini_rx: None,
         }
     }
 }
 
 impl App {
+    fn remember_recent(&mut self) {
+        let Some(srt) = &self.srt_source else { return };
+        let name = srt
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("proyecto")
+            .to_string();
+        let entry = RecentEntry {
+            name,
+            srt: srt.to_string_lossy().to_string(),
+            audio: self.audio.as_ref().map(|a| a.to_string_lossy().to_string()),
+        };
+        upsert_recent(&mut self.recent, entry);
+        let _ = save_recent(&self.recent);
+    }
+
     fn open_srt(&mut self, path: PathBuf) {
         match std::fs::read_to_string(&path) {
             Ok(content) => match parse_srt(&content, path.to_str()) {
@@ -113,10 +416,12 @@ impl App {
                     self.status = format!("{} subtítulos cargados", file.cues.len());
                     self.srt = Some(file);
                     self.selected = None;
-                    self.path = Some(path);
+                    self.path = Some(path.clone());
+                    self.srt_source = Some(path);
                     self.stats = None;
                     self.undo.clear();
                     self.redo.clear();
+                    self.remember_recent();
                 }
                 Err(err) => self.status = format!("Error al leer el SRT: {err}"),
             },
@@ -131,8 +436,10 @@ impl App {
         self.player = None;
         self.local_pos = 0.0;
         self.duration = 0.0;
+        self.zoom = 1.0;
         self.status = format!("Decodificando audio: {}", path.display());
         self.stage = "Decodificando audio…".to_string();
+        self.remember_recent();
         let (tx, rx) = channel::<Msg>();
         self.rx = Some(rx);
         std::thread::spawn(move || {
@@ -176,11 +483,7 @@ impl App {
     }
 
     fn seek(&mut self, seconds: f64) {
-        let max = if self.duration > 0.0 {
-            self.duration
-        } else {
-            0.0
-        };
+        let max = self.duration.max(0.0);
         let s = seconds.clamp(0.0, max);
         match &self.player {
             Some(p) => p.seek(s),
@@ -221,9 +524,29 @@ impl App {
         }
     }
 
-    fn export_to(&mut self, path: PathBuf) {
+    fn wave_view(&self) -> (f64, f64) {
+        let dur = self.duration.max(0.001);
+        if self.zoom <= 1.01 || self.duration <= 0.0 {
+            return (0.0, dur);
+        }
+        let span = (dur / self.zoom as f64).min(dur);
+        let center = self
+            .selected
+            .and_then(|i| self.srt.as_ref().and_then(|s| s.cues.get(i)))
+            .map(|c| (c.start_ms + c.end_ms) as f64 / 2000.0)
+            .unwrap_or(self.playhead());
+        let start = (center - span / 2.0).clamp(0.0, dur - span);
+        (start, start + span)
+    }
+
+    fn export_to(&mut self, path: PathBuf, vtt: bool) {
         let Some(srt) = &self.srt else { return };
-        match std::fs::write(&path, serialize_srt(srt)) {
+        let content = if vtt {
+            serialize_vtt(srt)
+        } else {
+            serialize_srt(srt)
+        };
+        match std::fs::write(&path, content) {
             Ok(()) => {
                 self.status = format!("Exportado a {}", path.display());
                 self.path = Some(path);
@@ -313,16 +636,13 @@ impl App {
         }
     }
 
-    fn split_at_playhead(&mut self) {
-        let Some(idx) = self.selected else {
+    fn with_snapshot(&mut self, f: impl FnOnce(&mut Vec<SrtCue>) -> Result<(), String>) {
+        let (Some(idx_sel), Some(srt)) = (self.selected, self.srt.clone()) else {
             return;
         };
-        let at_ms = (self.playhead() * 1000.0).round() as i64;
-        let Some(srt) = self.srt.clone() else {
-            return;
-        };
+        let _ = idx_sel;
         let mut cues = srt.cues.clone();
-        match split_cue(&mut cues, idx, at_ms) {
+        match f(&mut cues) {
             Ok(()) => {
                 self.undo.push(srt.cues);
                 self.redo.clear();
@@ -330,54 +650,87 @@ impl App {
                     s.cues = cues;
                     self.warnings = s.validate();
                 }
-                self.selected = Some(idx + 1);
-                self.status = "Subtítulo partido".to_string();
+                self.clamp_selection();
             }
-            Err(err) => self.status = format!("No se pudo partir: {err}"),
+            Err(err) => self.status = err,
+        }
+    }
+
+    fn split_at_playhead(&mut self) {
+        let Some(idx) = self.selected else { return };
+        let at_ms = (self.playhead() * 1000.0).round() as i64;
+        let before = self.srt.as_ref().map(|s| s.cues.len()).unwrap_or(0);
+        self.with_snapshot(|cues| split_cue(cues, idx, at_ms));
+        if self.srt.as_ref().map(|s| s.cues.len()).unwrap_or(0) > before {
+            self.selected = Some(idx + 1);
+            self.status = "Subtítulo partido".to_string();
         }
     }
 
     fn merge_selected(&mut self) {
-        let (Some(idx), Some(srt)) = (self.selected, self.srt.clone()) else {
-            return;
-        };
-        let mut cues = srt.cues.clone();
-        match merge_with_next(&mut cues, idx) {
-            Ok(()) => {
-                self.undo.push(srt.cues);
-                self.redo.clear();
-                if let Some(s) = &mut self.srt {
-                    s.cues = cues;
-                    self.warnings = s.validate();
-                }
-                self.clamp_selection();
-                self.status = "Subtítulo fusionado con el siguiente".to_string();
-            }
-            Err(err) => self.status = format!("No se pudo fusionar: {err}"),
+        let Some(idx) = self.selected else { return };
+        let before = self.srt.as_ref().map(|s| s.cues.len()).unwrap_or(0);
+        self.with_snapshot(|cues| merge_with_next(cues, idx));
+        if self.srt.as_ref().map(|s| s.cues.len()).unwrap_or(0) < before {
+            self.status = "Subtítulo fusionado con el siguiente".to_string();
         }
     }
 
     fn delete_selected(&mut self) {
-        let (Some(idx), Some(srt)) = (self.selected, self.srt.clone()) else {
-            return;
-        };
-        let mut cues = srt.cues.clone();
-        match delete_cue(&mut cues, idx) {
-            Ok(()) => {
-                self.undo.push(srt.cues);
-                self.redo.clear();
-                if let Some(s) = &mut self.srt {
-                    s.cues = cues;
-                    self.warnings = s.validate();
-                }
-                self.clamp_selection();
-                self.status = "Subtítulo borrado".to_string();
-            }
-            Err(err) => self.status = format!("No se pudo borrar: {err}"),
+        let Some(idx) = self.selected else { return };
+        let before = self.srt.as_ref().map(|s| s.cues.len()).unwrap_or(0);
+        self.with_snapshot(|cues| delete_cue(cues, idx));
+        if self.srt.as_ref().map(|s| s.cues.len()).unwrap_or(0) < before {
+            self.status = "Subtítulo borrado".to_string();
+        }
+    }
+
+    fn move_selected(&mut self, delta: isize) {
+        let Some(idx) = self.selected else { return };
+        let before = self.srt.clone().map(|s| s.cues).unwrap_or_default();
+        self.with_snapshot(|cues| move_cue(cues, idx, delta));
+        let after = self.srt.clone().map(|s| s.cues).unwrap_or_default();
+        if before != after {
+            self.selected = Some((idx as isize + delta) as usize);
+            self.status = "Subtítulo movido".to_string();
         }
     }
 
     fn poll_worker(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.gemini_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(text)) => {
+                    self.gemini_busy = false;
+                    match parse_srt(&text, None) {
+                        Ok(file) => {
+                            self.warnings = file.validate();
+                            self.status = "SRT generado con Gemini — usá Alinear con Whisper para ajustar los tiempos".to_string();
+                            self.srt = Some(file);
+                            self.selected = None;
+                            self.stats = None;
+                            self.show_gemini = false;
+                            self.undo.clear();
+                            self.redo.clear();
+                        }
+                        Err(err) => {
+                            self.status = format!("Gemini devolvió un SRT inválido: {err}");
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    self.gemini_busy = false;
+                    self.status = format!("Error de Gemini: {err}");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.gemini_rx = Some(rx);
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.gemini_busy = false;
+                }
+            }
+        }
+
         let Some(rx) = self.rx.take() else { return };
         let mut events = Vec::new();
         let mut disconnected = false;
@@ -446,130 +799,24 @@ impl App {
     }
 }
 
-fn draw_waveform(
-    ui: &mut egui::Ui,
-    peaks: &[f32],
-    duration: f64,
-    pos: f64,
-    region: Option<(f64, f64)>,
-) -> egui::Response {
-    let width = ui.available_width();
-    let height = 132.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
-    let painter = ui.painter_at(rect);
-
-    // center axis
-    let mid = rect.center().y;
-    painter.line_segment(
-        [egui::pos2(rect.left(), mid), egui::pos2(rect.right(), mid)],
-        Stroke::new(1.0, BORDER),
-    );
-
-    let dur = duration.max(0.001);
-    let bar_w = 3.0;
-    let pitch = 6.0;
-    let max_half = height * 0.5 - 16.0;
-    let cols = ((width - 8.0) / pitch).floor().max(1.0) as usize;
-    let inner_left = rect.left() + 4.0;
-
-    // region frame
-    if let Some((a, b)) = region {
-        let x1 = inner_left + (a / dur) as f32 * (width - 8.0);
-        let x2 = inner_left + (b / dur) as f32 * (width - 8.0);
-        let r = egui::Rect::from_min_max(
-            egui::pos2(x1, rect.top() + 4.0),
-            egui::pos2(x2.max(x1 + 2.0), rect.bottom() - 22.0),
-        );
-        painter.rect_filled(
-            r,
-            CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(99, 102, 241, 26),
-        );
-        painter.rect_stroke(
-            r,
-            CornerRadius::same(6),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(165, 180, 252, 150)),
-            egui::StrokeKind::Middle,
-        );
-    }
-
-    // bars
-    for c in 0..cols {
-        let t = (c as f32 + 0.5) / cols as f32;
-        let peak_idx = ((t * peaks.len() as f32) as usize).min(peaks.len().saturating_sub(1));
-        let amp = peaks.get(peak_idx).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-        let half = (amp * max_half).max(2.0);
-        let x = inner_left + c as f32 * pitch;
-        let time_s = t as f64 * dur;
-        let in_region = region.is_some_and(|(a, b)| time_s >= a && time_s <= b);
-        let color = if in_region {
-            WAVE_REGION
-        } else if time_s <= pos {
-            WAVE_PLAYED
-        } else {
-            WAVE_BASE
-        };
-        let r =
-            egui::Rect::from_min_max(egui::pos2(x, mid - half), egui::pos2(x + bar_w, mid + half));
-        painter.rect_filled(r, CornerRadius::same(2), color);
-    }
-
-    // time ticks
-    let ticks = 5;
-    for i in 0..=ticks {
-        let t = dur * i as f64 / ticks as f64;
-        let x = inner_left + (t / dur) as f32 * (width - 8.0);
-        painter.line_segment(
-            [
-                egui::pos2(x, rect.bottom() - 16.0),
-                egui::pos2(x, rect.bottom() - 4.0),
-            ],
-            Stroke::new(1.0, Color32::from_rgb(35, 40, 56)),
-        );
-        painter.text(
-            egui::pos2(x, rect.bottom() - 2.0),
-            Align2::CENTER_BOTTOM,
-            format!("{:.0}:{:02}", (t / 60.0) as i64, (t % 60.0) as i64),
-            FontId::monospace(10.0),
-            DIM,
-        );
-    }
-
-    // playhead
-    let px = inner_left + (pos / dur).clamp(0.0, 1.0) as f32 * (width - 8.0);
-    painter.line_segment(
-        [
-            egui::pos2(px, rect.top()),
-            egui::pos2(px, rect.bottom() - 16.0),
-        ],
-        Stroke::new(2.0, PLAYHEAD),
-    );
-    let pill =
-        egui::Rect::from_center_size(egui::pos2(px, rect.top() + 14.0), egui::vec2(64.0, 16.0));
-    painter.rect_filled(pill, CornerRadius::same(8), Color32::from_black_alpha(215));
-    painter.text(
-        pill.center(),
-        Align2::CENTER_CENTER,
-        ms_to_timestamp((pos * 1000.0) as i64),
-        FontId::monospace(10.0),
-        Color32::from_rgb(254, 202, 202),
-    );
-
-    response
-}
-
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        apply_theme(ui.ctx());
-        self.poll_worker(ui.ctx());
+        let ctx = ui.ctx().clone();
+        apply_theme(&ctx, self.settings.transparent_window);
+        if self.applied_transparent != self.settings.transparent_window {
+            ctx.send_viewport_cmd(ViewportCommand::Transparent(
+                self.settings.transparent_window,
+            ));
+            self.applied_transparent = self.settings.transparent_window;
+        }
+        self.poll_worker(&ctx);
         if self.is_playing() {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
 
         // Keyboard shortcuts (when not typing in a text field)
-        let typing = ui.ctx().text_edit_focused();
-        if !typing {
-            let keys: Vec<egui::Key> = ui.ctx().input(|i| {
+        if !ctx.text_edit_focused() {
+            let keys: Vec<egui::Key> = ctx.input(|i| {
                 i.events
                     .iter()
                     .filter_map(|e| match e {
@@ -583,7 +830,7 @@ impl eframe::App for App {
             for key in keys {
                 match key {
                     egui::Key::Space => self.toggle_play(),
-                    egui::Key::ArrowUp => {
+                    egui::Key::ArrowUp if !ctx.text_edit_focused() => {
                         if let Some(srt) = &self.srt {
                             let n = srt.cues.len();
                             if n > 0 {
@@ -616,22 +863,58 @@ impl eframe::App for App {
             }
         }
 
-        // ---------------- Top toolbar ----------------
-        egui::Panel::top("toolbar")
+        let transparent = self.settings.transparent_window;
+
+        // ---------------- Custom title bar ----------------
+        egui::Panel::top("titlebar")
             .frame(
                 egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .fill(glass(transparent, 21, 24, 33, 240))
+                    .inner_margin(egui::Margin::symmetric(12, 7))
                     .stroke(Stroke::new(1.0, BORDER)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Sincro").size(20.0).strong().color(TEXT));
-                    ui.label(
-                        RichText::new("alineador de subtítulos")
-                            .size(12.0)
-                            .color(DIM),
-                    );
+                    draw_logo(ui, 22.0);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Sincro").font(bold(15.0)).color(TEXT));
+                    ui.label(RichText::new("v0.1").size(10.0).color(DIM));
+                    ui.add_space(10.0);
+
+                    let avail = (ui.available_width() - 100.0).max(0.0);
+                    let (_, drag) =
+                        ui.allocate_exact_size(egui::vec2(avail, 22.0), Sense::click_and_drag());
+                    if drag.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    if drag.double_clicked() {
+                        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                    }
+
+                    if window_button(ui, "—", false) {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                    }
+                    if window_button(ui, "▢", false) {
+                        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                    }
+                    if window_button(ui, "✕", true) {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                });
+            });
+
+        // ---------------- Toolbar ----------------
+        egui::Panel::top("toolbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(glass(transparent, 17, 20, 28, 210))
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .stroke(Stroke::new(1.0, BORDER)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
                     if let Some(path) = &self.path {
                         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                         ui.label(
@@ -640,8 +923,8 @@ impl eframe::App for App {
                                 .color(MUTED)
                                 .background_color(Color32::from_rgb(30, 34, 48)),
                         );
+                        ui.add_space(6.0);
                     }
-                    ui.add_space(12.0);
 
                     if ui
                         .add(egui::Button::new(RichText::new("Abrir SRT").strong()).fill(ACCENT))
@@ -676,23 +959,49 @@ impl eframe::App for App {
                         },
                     );
                     ui.add_enabled_ui(self.srt.is_some(), |ui| {
-                        if ui.button("Exportar SRT…").clicked() {
-                            let suggested = self
-                                .path
-                                .as_ref()
-                                .and_then(|p| p.file_name())
-                                .and_then(|n| n.to_str())
-                                .map(|n| n.to_string())
-                                .unwrap_or_else(|| "salida.srt".to_string());
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Subtítulos SRT", &["srt"])
-                                .set_file_name(&suggested)
-                                .save_file()
-                            {
-                                self.export_to(path);
+                        ui.menu_button("Exportar…", |ui| {
+                            if ui.button("SRT (.srt)").clicked() {
+                                ui.close();
+                                let base = self
+                                    .srt_source
+                                    .as_ref()
+                                    .and_then(|p| p.file_stem())
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("subtitulos")
+                                    .to_string();
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Subtítulos SRT", &["srt"])
+                                    .set_file_name(format!("{base}.srt"))
+                                    .save_file()
+                                {
+                                    self.export_to(path, false);
+                                }
                             }
-                        }
+                            if ui.button("WebVTT (.vtt)").clicked() {
+                                ui.close();
+                                let base = self
+                                    .srt_source
+                                    .as_ref()
+                                    .and_then(|p| p.file_stem())
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("subtitulos")
+                                    .to_string();
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("WebVTT", &["vtt"])
+                                    .set_file_name(format!("{base}.vtt"))
+                                    .save_file()
+                                {
+                                    self.export_to(path, true);
+                                }
+                            }
+                        });
                     });
+                    if ui.button("Generar con IA…").clicked() {
+                        self.show_gemini = true;
+                    }
+                    if ui.button("⚙ Ajustes").clicked() {
+                        self.show_settings = true;
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(srt) = &self.srt {
@@ -701,15 +1010,14 @@ impl eframe::App for App {
                                     .color(OK)
                                     .strong(),
                             );
-                            ui.label(RichText::new("·").color(DIM));
-                            ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
-                                if ui.button("Deshacer").clicked() {
-                                    self.undo();
-                                }
-                            });
                             ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
                                 if ui.button("Rehacer").clicked() {
                                     self.redo();
+                                }
+                            });
+                            ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
+                                if ui.button("Deshacer").clicked() {
+                                    self.undo();
                                 }
                             });
                         }
@@ -721,8 +1029,8 @@ impl eframe::App for App {
         egui::Panel::bottom("status")
             .frame(
                 egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(16, 6))
+                    .fill(glass(transparent, 17, 20, 28, 220))
+                    .inner_margin(egui::Margin::symmetric(14, 6))
                     .stroke(Stroke::new(1.0, BORDER)),
             )
             .show(ui, |ui| {
@@ -759,13 +1067,15 @@ impl eframe::App for App {
         let mut do_split = false;
         let mut do_merge = false;
         let mut do_delete = false;
+        let mut do_up = false;
+        let mut do_down = false;
         if self.srt.is_some() {
             egui::Panel::right("inspector")
                 .resizable(false)
                 .exact_size(280.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(16, 19, 27))
+                        .fill(glass(transparent, 16, 19, 27, 210))
                         .inner_margin(egui::Margin::symmetric(14, 14)),
                 )
                 .show(ui, |ui| {
@@ -781,12 +1091,12 @@ impl eframe::App for App {
                         && let Some(cue) = srt.cues.get(i)
                     {
                         egui::Frame::new()
-                            .fill(CARD)
+                            .fill(glass(transparent, 21, 24, 33, 210))
                             .stroke(Stroke::new(1.0, BORDER))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(egui::Margin::symmetric(12, 10))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(&cue.text).size(14.0).strong());
+                                ui.label(RichText::new(&cue.text).size(14.0).font(bold(14.0)));
                                 ui.add_space(6.0);
                                 for (k, v) in [
                                     ("Inicio", ms_to_timestamp(cue.start_ms)),
@@ -825,6 +1135,16 @@ impl eframe::App for App {
                             }
                             if ui.button("Borrar").clicked() {
                                 do_delete = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Mover").size(11.0).color(DIM));
+                            if ui.button("↑ Subir").clicked() {
+                                do_up = true;
+                            }
+                            if ui.button("↓ Bajar").clicked() {
+                                do_down = true;
                             }
                         });
                     } else {
@@ -885,27 +1205,40 @@ impl eframe::App for App {
         if do_delete {
             self.delete_selected();
         }
+        if do_up {
+            self.move_selected(-1);
+        }
+        if do_down {
+            self.move_selected(1);
+        }
 
         // ---------------- Central panel ----------------
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(14)))
+            .frame(
+                egui::Frame::new()
+                    .fill(glass(transparent, 12, 14, 20, 205))
+                    .inner_margin(egui::Margin::same(14)),
+            )
             .show(ui, |ui| {
                 if self.srt.is_none() {
+                    let mut open_recent: Option<RecentEntry> = None;
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
-                            ui.add_space(70.0);
-                            ui.label(RichText::new("Sincro").size(44.0).strong().color(TEXT));
-                            ui.add_space(8.0);
+                            ui.add_space(50.0);
+                            draw_logo(ui, 52.0);
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Sincro").font(bold(40.0)).color(TEXT));
+                            ui.add_space(6.0);
                             ui.label(
                                 RichText::new("Alineá tus subtítulos con el audio. Nativo, rápido, sin navegador.")
-                                    .size(15.0)
+                                    .size(14.0)
                                     .color(MUTED),
                             );
-                            ui.add_space(28.0);
+                            ui.add_space(22.0);
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("  Abrir archivo .SRT  ").size(16.0).strong(),
+                                        RichText::new("  Abrir archivo .SRT  ").size(15.0).strong(),
                                     )
                                     .fill(ACCENT),
                                 )
@@ -916,8 +1249,36 @@ impl eframe::App for App {
                             {
                                 self.open_srt(path);
                             }
+                            if !self.recent.is_empty() {
+                                ui.add_space(26.0);
+                                ui.label(
+                                    RichText::new("RECIENTES").size(10.0).color(DIM).strong(),
+                                );
+                                ui.add_space(6.0);
+                                for entry in self.recent.clone() {
+                                    let label = format!(
+                                        "{}    ·    {}",
+                                        entry.name,
+                                        Path::new(&entry.srt)
+                                            .parent()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_default()
+                                    );
+                                    if ui.add(egui::Button::new(RichText::new(label).size(12.0))).clicked() {
+                                        open_recent = Some(entry);
+                                    }
+                                }
+                            }
                         });
                     });
+                    if let Some(entry) = open_recent {
+                        self.open_srt(PathBuf::from(entry.srt));
+                        if let Some(audio) = entry.audio {
+                            if Path::new(&audio).exists() {
+                                self.open_audio(PathBuf::from(audio));
+                            }
+                        }
+                    }
                     return;
                 }
 
@@ -927,115 +1288,115 @@ impl eframe::App for App {
                     .selected
                     .and_then(|i| self.srt.as_ref().and_then(|s| s.cues.get(i)))
                     .map(|c| (c.start_ms as f64 / 1000.0, c.end_ms as f64 / 1000.0));
+                let view = self.wave_view();
 
-                egui::Frame::new()
-                    .fill(CARD)
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let badge = if self.stats.is_some() { "ALINEADO" } else { "SRT CARGADO" };
-                            ui.label(
-                                RichText::new(badge)
-                                    .size(10.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(165, 180, 253))
-                                    .background_color(Color32::from_rgba_unmultiplied(99, 102, 241, 36)),
-                            );
-                            let dur = self.duration;
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} / {}",
-                                    ms_to_timestamp((pos * 1000.0) as i64),
-                                    ms_to_timestamp((dur * 1000.0) as i64)
-                                ))
-                                .size(12.0)
-                                .monospace()
-                                .color(TEXT),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if self.audio.is_some() {
-                                    ui.label(
-                                        RichText::new(
-                                            self.audio
-                                                .as_ref()
-                                                .and_then(|p| p.file_name())
-                                                .and_then(|n| n.to_str())
-                                                .unwrap_or("audio"),
-                                        )
-                                        .size(11.0)
-                                        .color(DIM),
-                                    );
+                card_frame(transparent).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let badge = if self.stats.is_some() { "ALINEADO" } else { "SRT CARGADO" };
+                        ui.label(
+                            RichText::new(badge)
+                                .size(10.0)
+                                .strong()
+                                .color(Color32::from_rgb(165, 180, 253))
+                                .background_color(Color32::from_rgba_unmultiplied(99, 102, 241, 36)),
+                        );
+                        let dur = self.duration;
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                ms_to_timestamp((pos * 1000.0) as i64),
+                                ms_to_timestamp((dur * 1000.0) as i64)
+                            ))
+                            .size(12.0)
+                            .monospace()
+                            .color(TEXT),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_enabled_ui(self.audio.is_some(), |ui| {
+                                if ui.button("Ajustar").clicked() {
+                                    self.zoom = 1.0;
                                 }
-                            });
-                        });
-
-                        ui.add_space(4.0);
-                        if self.peaks.is_empty() {
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 132.0),
-                                Sense::hover(),
-                            );
-                            ui.painter().rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(17, 20, 28));
-                            ui.painter().text(
-                                rect.center(),
-                                Align2::CENTER_CENTER,
-                                if self.audio.is_some() {
-                                    "Decodificando audio…"
-                                } else {
-                                    "Abrí un audio para ver la onda y reproducir"
-                                },
-                                FontId::proportional(13.0),
-                                DIM,
-                            );
-                        } else {
-                            let resp = draw_waveform(ui, &self.peaks, self.duration, pos, region);
-                            if resp.clicked()
-                                && let Some(p) = resp.interact_pointer_pos()
-                            {
-                                let rel = (p.x - (resp.rect.left() + 4.0)) / (resp.rect.width() - 8.0);
-                                let t = rel.clamp(0.0, 1.0) as f64 * self.duration;
-                                self.seek(t);
-                            }
-                        }
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            let has_audio = self.player.is_some();
-                            ui.add_enabled_ui(has_audio, |ui| {
-                                if ui.button("« 2 s").clicked() {
-                                    self.seek(self.playhead() - 2.0);
+                                if ui.button("＋").clicked() {
+                                    self.zoom = (self.zoom * 1.5).clamp(1.0, 16.0);
                                 }
-                                let label = if self.is_playing() { "⏸ Pausar" } else { "▶ Reproducir" };
-                                if ui
-                                    .add(egui::Button::new(RichText::new(label).strong()).fill(ACCENT))
-                                    .clicked()
-                                {
-                                    self.toggle_play();
-                                }
-                                if ui.button("2 s »").clicked() {
-                                    self.seek(self.playhead() + 2.0);
-                                }
-                            });
-                            ui.add_enabled_ui(has_audio, |ui| {
-                                let loop_text = if self.loop_enabled { "⟲ Loop ON" } else { "⟲ Loop" };
-                                if ui.button(loop_text).clicked() {
-                                    self.loop_enabled = !self.loop_enabled;
-                                    self.refresh_loop();
-                                }
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if self.duration > 0.0 {
-                                    ui.label(
-                                        RichText::new(format!("{:.1} s · 16 kHz mono", self.duration))
-                                            .size(11.0)
-                                            .color(DIM),
-                                    );
+                                ui.label(
+                                    RichText::new(format!("{:.1}×", self.zoom)).size(11.0).color(MUTED),
+                                );
+                                if ui.button("−").clicked() {
+                                    self.zoom = (self.zoom / 1.5).clamp(1.0, 16.0);
                                 }
                             });
                         });
                     });
+
+                    ui.add_space(4.0);
+                    if self.peaks.is_empty() {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(ui.available_width(), 132.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(8),
+                            Color32::from_rgb(17, 20, 28),
+                        );
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            if self.audio.is_some() {
+                                "Decodificando audio…"
+                            } else {
+                                "Abrí un audio para ver la onda y reproducir"
+                            },
+                            FontId::proportional(13.0),
+                            DIM,
+                        );
+                    } else {
+                        let resp = draw_waveform(ui, &self.peaks, self.duration, pos, region, view);
+                        if resp.clicked()
+                            && let Some(p) = resp.interact_pointer_pos()
+                        {
+                            let rel =
+                                (p.x - (resp.rect.left() + 4.0)) / (resp.rect.width() - 8.0);
+                            let t = view.0 + rel.clamp(0.0, 1.0) as f64 * (view.1 - view.0);
+                            self.seek(t);
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let has_audio = self.player.is_some();
+                        ui.add_enabled_ui(has_audio, |ui| {
+                            if ui.button("« 2 s").clicked() {
+                                self.seek(self.playhead() - 2.0);
+                            }
+                            let label = if self.is_playing() { "⏸ Pausar" } else { "▶ Reproducir" };
+                            if ui
+                                .add(egui::Button::new(RichText::new(label).strong()).fill(ACCENT))
+                                .clicked()
+                            {
+                                self.toggle_play();
+                            }
+                            if ui.button("2 s »").clicked() {
+                                self.seek(self.playhead() + 2.0);
+                            }
+                        });
+                        ui.add_enabled_ui(has_audio, |ui| {
+                            let loop_text = if self.loop_enabled { "⟲ Loop ON" } else { "⟲ Loop" };
+                            if ui.button(loop_text).clicked() {
+                                self.loop_enabled = !self.loop_enabled;
+                                self.refresh_loop();
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.duration > 0.0 {
+                                ui.label(
+                                    RichText::new(format!("{:.1} s · 16 kHz mono", self.duration))
+                                        .size(11.0)
+                                        .color(DIM),
+                                );
+                            }
+                        });
+                    });
+                });
 
                 ui.add_space(8.0);
 
@@ -1064,7 +1425,7 @@ impl eframe::App for App {
 
                 // ---- cue list ----
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Subtítulos").size(13.0).strong());
+                    ui.label(RichText::new("Subtítulos").size(13.0).font(bold(13.0)));
                     let count = self.srt.as_ref().map(|s| s.cues.len()).unwrap_or(0);
                     ui.label(RichText::new(format!("{} cues", count)).size(11.0).color(DIM));
                 });
@@ -1078,7 +1439,11 @@ impl eframe::App for App {
                         let is_selected = *selected == Some(i);
                         let active = play_s >= cue.start_ms as f64 / 1000.0
                             && play_s <= cue.end_ms as f64 / 1000.0;
-                        let fill = if is_selected { CARD_ACTIVE } else { CARD };
+                        let fill = if is_selected {
+                            glass(transparent, 27, 31, 51, 225)
+                        } else {
+                            glass(transparent, 21, 24, 33, 200)
+                        };
                         let stroke = if is_selected {
                             Stroke::new(1.0, ACCENT)
                         } else if active {
@@ -1126,7 +1491,6 @@ impl eframe::App for App {
                                     );
                                 });
                             });
-                        // click on the tag/duration area selects the cue
                         let resp = frame_resp.response.interact(Sense::click());
                         if resp.clicked() && *selected != Some(i) {
                             *selected = Some(i);
@@ -1135,19 +1499,131 @@ impl eframe::App for App {
                     }
                 });
             });
+
+        // ---------------- Settings window ----------------
+        if self.show_settings {
+            let mut open = true;
+            egui::Window::new("Ajustes")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(360.0)
+                .show(&ctx, |ui| {
+                    ui.label(RichText::new("Gemini API key").size(11.0).color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.gemini_api_key)
+                            .password(true)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("AIza…"),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Modelo").size(11.0).color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.gemini_model)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(10.0);
+                    ui.checkbox(
+                        &mut self.settings.transparent_window,
+                        "Ventana translúcida (efecto glass)",
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Guardar").strong()).fill(ACCENT))
+                            .clicked()
+                        {
+                            match save_settings(&self.settings) {
+                                Ok(()) => {
+                                    self.status = "Ajustes guardados".to_string();
+                                    self.show_settings = false;
+                                }
+                                Err(err) => self.status = err,
+                            }
+                        }
+                        if ui.button("Cerrar").clicked() {
+                            self.show_settings = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_settings = false;
+            }
+        }
+
+        // ---------------- Gemini window ----------------
+        if self.show_gemini {
+            let mut open = true;
+            egui::Window::new("Generar SRT con Gemini")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(480.0)
+                .show(&ctx, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Pegá la letra o el texto del audio y Gemini propone un SRT:",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.gemini_lyrics)
+                            .desired_rows(9)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Letra de la canción…"),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let ready = !self.gemini_busy && !self.settings.gemini_api_key.is_empty();
+                        ui.add_enabled_ui(ready, |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Generar SRT").strong())
+                                        .fill(ACCENT),
+                                )
+                                .clicked()
+                            {
+                                self.gemini_busy = true;
+                                self.status = "Generando SRT con Gemini…".to_string();
+                                let (tx, rx) = channel();
+                                self.gemini_rx = Some(rx);
+                                let key = self.settings.gemini_api_key.clone();
+                                let model = self.settings.gemini_model.clone();
+                                let lyrics = self.gemini_lyrics.clone();
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(generate_srt(&key, &model, &lyrics));
+                                });
+                            }
+                        });
+                        if self.gemini_busy {
+                            ui.spinner();
+                            ui.label(RichText::new("Generando…").size(12.0).color(MUTED));
+                        } else if self.settings.gemini_api_key.is_empty() {
+                            ui.label(
+                                RichText::new("Configurá la API key en ⚙ Ajustes")
+                                    .size(11.0)
+                                    .color(WARN),
+                            );
+                        }
+                    });
+                });
+            if !open {
+                self.show_gemini = false;
+            }
+        }
     }
 }
 
 fn stat_box(ui: &mut egui::Ui, value: &str, label: &str, color: Color32) {
     egui::Frame::new()
-        .fill(CARD)
+        .fill(Color32::from_rgb(21, 24, 33))
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.set_width(104.0);
-                ui.label(RichText::new(value).size(17.0).strong().color(color));
+                ui.label(RichText::new(value).font(bold(17.0)).color(color));
                 ui.label(RichText::new(label).size(10.0).color(DIM));
             });
         });
@@ -1205,10 +1681,13 @@ fn main() -> eframe::Result {
     }
     let initial_srt = args.first().map(PathBuf::from);
     let initial_audio = args.get(1).map(PathBuf::from);
+    let settings = load_settings();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Sincro")
+            .with_decorations(false)
+            .with_transparent(settings.transparent_window)
             .with_inner_size([1200.0, 800.0])
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
@@ -1216,7 +1695,8 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Sincro",
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            setup_fonts(&cc.egui_ctx);
             let mut app = App::default();
             if let Some(path) = initial_srt {
                 app.open_srt(path);

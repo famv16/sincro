@@ -76,6 +76,23 @@ pub fn delete_cue(cues: &mut Vec<SrtCue>, idx: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Move the cue's text (and confidence) one position up (`delta = -1`) or down
+/// (`delta = 1`), keeping the timings where they are.
+pub fn move_cue(cues: &mut [SrtCue], idx: usize, delta: isize) -> Result<(), String> {
+    let target = idx as isize + delta;
+    if idx >= cues.len() || target < 0 || target as usize >= cues.len() {
+        return Err("no hay subtítulo en esa dirección".to_string());
+    }
+    let target = target as usize;
+    let text = cues[idx].text.clone();
+    let conf = cues[idx].confidence;
+    cues[idx].text = cues[target].text.clone();
+    cues[idx].confidence = cues[target].confidence;
+    cues[target].text = text;
+    cues[target].confidence = conf;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +151,18 @@ mod tests {
         assert_eq!(cues[0].index, 1);
         assert_eq!(cues[0].text, "cinco seis");
         assert!(delete_cue(&mut cues, 5).is_err());
+    }
+
+    #[test]
+    fn move_cue_swaps_text_down_and_up() {
+        let mut cues = sample();
+        move_cue(&mut cues, 0, 1).unwrap();
+        assert_eq!(cues[0].text, "cinco seis");
+        assert_eq!(cues[1].text, "uno dos tres cuatro");
+        assert_eq!(cues[0].start_ms, 1000);
+        assert_eq!(cues[1].start_ms, 5000);
+        move_cue(&mut cues, 1, -1).unwrap();
+        assert_eq!(cues[0].text, "uno dos tres cuatro");
+        assert!(move_cue(&mut cues, 1, 1).is_err());
     }
 }
