@@ -13,7 +13,7 @@ pub fn app_data_dir() -> PathBuf {
     base.join("sincro")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub gemini_api_key: String,

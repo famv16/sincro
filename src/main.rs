@@ -43,6 +43,11 @@ static P_SURFACE2: AtomicU32 = AtomicU32::new(0x161B2A);
 static P_OPACITY: AtomicUsize = AtomicUsize::new(86);
 static P_RADIUS: AtomicUsize = AtomicUsize::new(16);
 static P_GLOW: AtomicBool = AtomicBool::new(true);
+static P_LIGHT: AtomicBool = AtomicBool::new(false);
+
+fn is_light() -> bool {
+    P_LIGHT.load(Ordering::Relaxed)
+}
 
 fn unpack_color(v: u32) -> Color32 {
     Color32::from_rgb(((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8)
@@ -103,9 +108,35 @@ fn apply_palette(s: &Settings) {
         Ordering::Relaxed,
     );
     P_GLOW.store(s.glow_borders, Ordering::Relaxed);
+    P_LIGHT.store(s.theme == "light", Ordering::Relaxed);
+}
+
+/// En el tema claro las superficies oscuras se pintan claras: se invierte la
+/// luminosidad de los tonos de superficie conservando el tinte.
+fn light_inverse(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    if !is_light() {
+        return (r, g, b);
+    }
+    let maxc = r.max(g).max(b);
+    if maxc > 84 {
+        return (r, g, b);
+    }
+    let luma = r as f32 * 0.30 + g as f32 * 0.59 + b as f32 * 0.11;
+    let target = 255.0 - (luma / 84.0).clamp(0.0, 1.0) * 26.0;
+    let t = |c: u8| -> u8 { (target + (c as f32 - luma) * 0.55).clamp(0.0, 255.0) as u8 };
+    (t(r), t(g), t(b))
+}
+
+fn hover_overlay(alpha: u8) -> Color32 {
+    if is_light() {
+        Color32::from_rgba_unmultiplied(15, 23, 42, alpha)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, alpha)
+    }
 }
 
 fn glass(transparent: bool, r: u8, g: u8, b: u8, alpha: u8) -> Color32 {
+    let (r, g, b) = light_inverse(r, g, b);
     if transparent {
         let op = P_OPACITY.load(Ordering::Relaxed) as f32 / 100.0;
         Color32::from_rgba_unmultiplied(r, g, b, (alpha as f32 * op).clamp(0.0, 255.0) as u8)
@@ -233,16 +264,12 @@ fn sidebar_fill(transparent: bool, light: bool) -> Color32 {
     }
 }
 
-fn side_action(ui: &mut egui::Ui, label: &str, transparent: bool) -> bool {
+fn side_action(ui: &mut egui::Ui, label: &str) -> bool {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
     let p = ui.painter_at(rect);
     if resp.hovered() {
-        p.rect_filled(
-            rect,
-            CornerRadius::same(9),
-            glass(transparent, 255, 255, 255, 14),
-        );
+        p.rect_filled(rect, CornerRadius::same(9), hover_overlay(14));
     }
     p.text(
         egui::pos2(rect.left() + 10.0, rect.center().y),
@@ -281,11 +308,7 @@ fn side_option(
             egui::StrokeKind::Inside,
         );
     } else if resp.hovered() {
-        p.rect_filled(
-            rect,
-            CornerRadius::same(10),
-            glass(transparent, 255, 255, 255, 12),
-        );
+        p.rect_filled(rect, CornerRadius::same(10), hover_overlay(12));
     }
     let mut x = rect.left() + 10.0;
     if let Some(c) = dot {
@@ -540,9 +563,13 @@ fn glass_slider_row(
     value_text: impl Fn(f32) -> String,
 ) {
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [130.0, 18.0],
-            egui::Label::new(RichText::new(label).size(11.5).color(muted())),
+        let (lrect, _) = ui.allocate_exact_size(egui::vec2(130.0, 18.0), Sense::hover());
+        ui.painter().text(
+            egui::pos2(lrect.left(), lrect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(11.5),
+            muted(),
         );
         let avail = ui.available_width();
         let val_w = 58.0;
@@ -561,7 +588,12 @@ fn glass_slider_row(
         let t = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0);
         let kx = x0 + t * (x1 - x0);
         let rail = egui::Rect::from_min_max(egui::pos2(x0, cy - 2.0), egui::pos2(x1, cy + 2.0));
-        ui.painter().rect_filled(rail, 999.0, Color32::from_rgb(27, 34, 51));
+        let rail_col = if is_light() {
+            Color32::from_rgb(219, 225, 238)
+        } else {
+            Color32::from_rgb(27, 34, 51)
+        };
+        ui.painter().rect_filled(rail, 999.0, rail_col);
         let fill = egui::Rect::from_min_max(
             egui::pos2(x0, cy - 2.0),
             egui::pos2((kx).max(x0 + 2.0), cy + 2.0),
@@ -1344,6 +1376,7 @@ struct App {
     undo: Vec<Vec<SrtCue>>,
     redo: Vec<Vec<SrtCue>>,
     settings: Settings,
+    saved_settings: Settings,
     applied_transparent: bool,
     win_blur_applied: bool,
     own_backdrop: bool,
@@ -1410,6 +1443,7 @@ impl Default for App {
             applied_transparent: !settings.transparent_window,
             win_blur_applied: false,
             own_backdrop: false,
+            saved_settings: settings.clone(),
             settings,
             view: View::Projects,
             show_gemini: false,
@@ -1634,9 +1668,19 @@ impl App {
         body: impl FnOnce(&mut Self, &mut egui::Ui),
     ) {
         let total = ui.available_width();
-        let left_w = 210.0f32.min(total * 0.42);
-        let right_w = (total - left_w - 18.0).max(140.0);
+        if total < 560.0 {
+            ui.label(RichText::new(title).font(bold(14.0)).color(text()));
+            ui.add_space(2.0);
+            ui.label(RichText::new(desc).size(11.0).color(dim()));
+            ui.add_space(10.0);
+            body(self, ui);
+            return;
+        }
+        let gap = 18.0;
+        let left_w = 210.0f32.min((total - gap) * 0.38);
+        let right_w = (total - left_w - gap).max(140.0);
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             ui.allocate_ui_with_layout(
                 egui::vec2(left_w, 10.0),
                 egui::Layout::top_down(egui::Align::Min),
@@ -1647,7 +1691,7 @@ impl App {
                     ui.label(RichText::new(desc).size(11.0).color(dim()));
                 },
             );
-            ui.add_space(18.0);
+            ui.add_space(gap);
             ui.allocate_ui_with_layout(
                 egui::vec2(right_w, 10.0),
                 egui::Layout::top_down(egui::Align::Min),
@@ -1952,6 +1996,14 @@ impl App {
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui, transparent: bool) {
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(18, 12))
+            .show(ui, |ui| {
+                self.settings_page_inner(ui, transparent);
+            });
+    }
+
+    fn settings_page_inner(&mut self, ui: &mut egui::Ui, transparent: bool) {
         ui.horizontal(|ui| {
             if ghost_button(ui, "← Volver").clicked() {
                 self.view = if self.srt.is_some() {
@@ -1989,11 +2041,42 @@ impl App {
         ui.add_space(10.0);
 
         let total_w = ui.available_width();
-        let narrow = total_w < 760.0;
+        let narrow = total_w < 800.0;
         let nav_w = if narrow { 0.0 } else { 168.0 };
         let names = ["Apariencia", "Reproductor", "Whisper", "Gemini", "Datos", "Atajos"];
         let mut ypos = [0f32; 6];
         let mut jump: Option<usize> = None;
+
+        if narrow {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for (i, name) in names.iter().enumerate() {
+                    let active = self.settings_section == i;
+                    let btn = ui.add(
+                        egui::Button::new(RichText::new(*name).size(12.0).color(if active {
+                            Color32::WHITE
+                        } else {
+                            muted()
+                        }))
+                        .fill(if active {
+                            glass(transparent, 124, 108, 246, 90)
+                        } else {
+                            glass(transparent, 20, 25, 42, 205)
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if active { accent() } else { border() },
+                        ))
+                        .corner_radius(CornerRadius::same(13))
+                        .min_size(egui::vec2(0.0, 28.0)),
+                    );
+                    if btn.clicked() {
+                        jump = Some(i);
+                    }
+                }
+            });
+            ui.add_space(10.0);
+        }
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -2288,7 +2371,7 @@ impl App {
                     || !self.proj_search.trim().is_empty();
                 if filtered {
                     ui.add_space(16.0);
-                    if side_action(ui, "Limpiar filtros", transparent) {
+                    if side_action(ui, "Limpiar filtros") {
                         self.proj_search.clear();
                         self.proj_status = ProjStatusFilter::All;
                         self.proj_date = ProjDateFilter::Any;
@@ -2389,11 +2472,7 @@ impl App {
                             let clear_id = egui::Id::unique("projects_search_clear");
                             let clear = ui.interact(clear_rect, clear_id, Sense::click());
                             if clear.hovered() {
-                                sp.circle_filled(
-                                    clear_rect.center(),
-                                    10.0,
-                                    glass(transparent, 255, 255, 255, 22),
-                                );
+                                sp.circle_filled(clear_rect.center(), 10.0, hover_overlay(22));
                             }
                             let cc = clear_rect.center();
                             let half = 4.2;
@@ -3513,7 +3592,11 @@ impl eframe::App for App {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         if self.settings.transparent_window {
             if self.own_backdrop {
-                [7.0 / 255.0, 10.0 / 255.0, 20.0 / 255.0, 1.0]
+                if is_light() {
+                    [0.972, 0.975, 0.984, 1.0]
+                } else {
+                    [7.0 / 255.0, 10.0 / 255.0, 20.0 / 255.0, 1.0]
+                }
             } else {
                 [0.0, 0.0, 0.0, 0.0]
             }
@@ -5480,6 +5563,11 @@ impl eframe::App for App {
         }
 
         window_resize_grips(ui);
+
+        // Ajustes: se aplican al instante y también se guardan solos.
+        if self.settings != self.saved_settings && save_settings(&self.settings).is_ok() {
+            self.saved_settings = self.settings.clone();
+        }
     }
 }
 
