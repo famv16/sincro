@@ -1531,9 +1531,10 @@ impl App {
                 ui.label(RichText::new("Acerca de Sincro").font(bold(13.5)).color(text()));
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(
-                        "v0.2.0 — alineador de subtítulos nativo en Rust + egui + whisper-rs. Vista previa de video con ffmpeg (opcional) y separación vocal con Demucs (opcional).",
-                    )
+                    RichText::new(format!(
+                        "v{} — alineador de subtítulos nativo en Rust + egui + whisper-rs. Vista previa de video con ffmpeg (opcional) y separación vocal con Demucs (opcional).",
+                        env!("CARGO_PKG_VERSION")
+                    ))
                     .size(11.0)
                     .color(muted()),
                 );
