@@ -9,7 +9,7 @@ Written from scratch in Rust + egui — no browser, no web server, no Python run
 - **Audio**: symphonia (decode WAV/MP3/FLAC/OGG/M4A → 16 kHz mono f32), cpal (playback with seek and loop)
 - **Speech**: whisper-rs 0.16 (whisper.cpp) with token timestamps grouped into words; ggml model auto-downloaded to `~/.local/share/sincro/models` (default `base`, override with `SINCRO_MODEL=small|tiny|…`)
 - **Alignment**: Needleman-Wunsch word matching, linear gap interpolation, cue timing policy (tail 120 ms, min gap 50 ms, min 700 ms, max 8 s)
-- **Extras**: Gemini SRT generation from lyrics, SRT + WebVTT export, recent projects, undo/redo, cue editing
+- **Extras**: Gemini SRT generation from lyrics (custom prompt), SRT + WebVTT export, recent projects, undo/redo, cue editing (split/merge/delete/reorder), playback speed (0.5×–2×), optional Demucs vocal separation (external `demucs` CLI), visible glass theme across all panels
 
 ## Phases
 
