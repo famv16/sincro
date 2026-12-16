@@ -15,6 +15,8 @@ struct Inner {
     playing: AtomicBool,
     /// Optional loop range in seconds.
     loop_range: Mutex<Option<(f64, f64)>>,
+    /// Playback speed multiplier (1.0 = normal).
+    rate: Mutex<f64>,
 }
 
 impl Inner {
@@ -51,6 +53,7 @@ impl Player {
             pos: Mutex::new(0.0),
             playing: AtomicBool::new(false),
             loop_range: Mutex::new(None),
+            rate: Mutex::new(1.0),
         });
 
         let stream = match format {
@@ -116,6 +119,14 @@ impl Player {
     pub fn set_loop(&self, range: Option<(f64, f64)>) {
         *self.inner.loop_range.lock().unwrap() = range;
     }
+
+    pub fn set_speed(&self, rate: f64) {
+        *self.inner.rate.lock().unwrap() = rate.clamp(0.25, 4.0);
+    }
+
+    pub fn speed(&self) -> f64 {
+        *self.inner.rate.lock().unwrap()
+    }
 }
 
 fn build_stream<T>(
@@ -135,6 +146,7 @@ where
             move |data: &mut [T], _| {
                 let mut pos = inner.pos.lock().unwrap();
                 let lp = *inner.loop_range.lock().unwrap();
+                let rate_speed = *inner.rate.lock().unwrap();
                 let mut playing = inner.playing.load(Ordering::Relaxed);
                 let duration = inner.duration();
                 let rate = inner.src_rate as f64;
@@ -154,7 +166,7 @@ where
                             0.0
                         };
 
-                        *pos += 1.0 / out_rate;
+                        *pos += rate_speed / out_rate;
                         if let Some((start, end)) = lp {
                             if *pos >= end {
                                 *pos = start;

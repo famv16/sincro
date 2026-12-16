@@ -102,8 +102,8 @@ fn setup_fonts(ctx: &egui::Context) {
 
 fn apply_theme(ctx: &egui::Context, transparent: bool) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = glass(transparent, 21, 24, 33, 236);
-    visuals.window_fill = glass(transparent, 19, 22, 31, 248);
+    visuals.panel_fill = glass(transparent, 21, 24, 33, 224);
+    visuals.window_fill = glass(transparent, 19, 22, 31, 238);
     visuals.extreme_bg_color = glass(transparent, 14, 16, 24, 220);
     visuals.override_text_color = Some(TEXT);
     visuals.selection.bg_fill = ACCENT;
@@ -125,7 +125,7 @@ fn apply_theme(ctx: &egui::Context, transparent: bool) {
 
 fn card_frame(transparent: bool) -> egui::Frame {
     egui::Frame::new()
-        .fill(glass(transparent, 21, 24, 33, 225))
+        .fill(glass(transparent, 21, 24, 33, 192))
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(12))
         .shadow(egui::Shadow {
@@ -352,6 +352,9 @@ struct App {
     gemini_lyrics: String,
     gemini_busy: bool,
     gemini_rx: Option<Receiver<Result<String, String>>>,
+    separate_vocals: bool,
+    has_demucs: bool,
+    speed: f64,
 }
 
 impl Default for App {
@@ -387,6 +390,12 @@ impl Default for App {
             gemini_lyrics: String::new(),
             gemini_busy: false,
             gemini_rx: None,
+            separate_vocals: false,
+            has_demucs: std::process::Command::new("demucs")
+                .arg("--version")
+                .output()
+                .is_ok(),
+            speed: 1.0,
         }
     }
 }
@@ -460,6 +469,7 @@ impl App {
                 if self.loop_enabled {
                     player.set_loop(self.current_loop_range());
                 }
+                player.set_speed(self.speed);
                 self.player = Some(player);
                 self.status = format!("Audio listo: {:.0} s", self.duration);
             }
@@ -566,6 +576,7 @@ impl App {
         self.stats = None;
 
         let model = std::env::var("SINCRO_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+        let separate = self.separate_vocals && self.has_demucs;
         std::thread::spawn(move || {
             let tx_progress = tx.clone();
             let tx_send = tx.clone();
@@ -574,7 +585,29 @@ impl App {
                 let _ = tx_send.send(Msg::Progress(p, s.to_string()));
             };
             let result = (|| -> Result<(SrtFile, AlignStats), String> {
-                let samples = load_mono_16k(&audio)?;
+                let samples = if separate {
+                    send(0.04, "Separando voz con Demucs…");
+                    let out_dir =
+                        std::env::temp_dir().join(format!("sincro-demucs-{}", std::process::id()));
+                    let status = std::process::Command::new("demucs")
+                        .args(["--two-stems", "vocals", "-n", "htdemucs", "-o"])
+                        .arg(&out_dir)
+                        .arg(&audio)
+                        .status()
+                        .map_err(|e| format!("no se pudo ejecutar demucs: {e}"))?;
+                    if !status.success() {
+                        return Err("Demucs falló al separar la voz".to_string());
+                    }
+                    let stem = audio
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("audio");
+                    let vocals = out_dir.join("htdemucs").join(stem).join("vocals.wav");
+                    send(0.12, "Cargando voz separada…");
+                    load_mono_16k(&vocals)?
+                } else {
+                    load_mono_16k(&audio)?
+                };
                 send(0.05, "Preparando modelo de Whisper…");
                 let model_path = ensure_model(&model, |done, total| {
                     let p = match total {
@@ -869,7 +902,7 @@ impl eframe::App for App {
         egui::Panel::top("titlebar")
             .frame(
                 egui::Frame::new()
-                    .fill(glass(transparent, 21, 24, 33, 240))
+                    .fill(glass(transparent, 21, 24, 33, 226))
                     .inner_margin(egui::Margin::symmetric(12, 7))
                     .stroke(Stroke::new(1.0, BORDER)),
             )
@@ -909,7 +942,7 @@ impl eframe::App for App {
         egui::Panel::top("toolbar")
             .frame(
                 egui::Frame::new()
-                    .fill(glass(transparent, 17, 20, 28, 210))
+                    .fill(glass(transparent, 17, 20, 28, 218))
                     .inner_margin(egui::Margin::symmetric(14, 8))
                     .stroke(Stroke::new(1.0, BORDER)),
             )
@@ -996,6 +1029,15 @@ impl eframe::App for App {
                             }
                         });
                     });
+                    let sep_resp = ui.add_enabled(
+                        self.has_demucs,
+                        egui::Checkbox::new(&mut self.separate_vocals, "Separar voz"),
+                    );
+                    if !self.has_demucs {
+                        sep_resp.on_hover_text("Requiere Demucs instalado (pip install demucs)");
+                    } else {
+                        sep_resp.on_hover_text("Separa la voz del instrumental con Demucs antes de transcribir (más lento)");
+                    }
                     if ui.button("Generar con IA…").clicked() {
                         self.show_gemini = true;
                     }
@@ -1003,25 +1045,6 @@ impl eframe::App for App {
                         self.show_settings = true;
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(srt) = &self.srt {
-                            ui.label(
-                                RichText::new(format!("{} cues", srt.cues.len()))
-                                    .color(OK)
-                                    .strong(),
-                            );
-                            ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
-                                if ui.button("Rehacer").clicked() {
-                                    self.redo();
-                                }
-                            });
-                            ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
-                                if ui.button("Deshacer").clicked() {
-                                    self.undo();
-                                }
-                            });
-                        }
-                    });
                 });
             });
 
@@ -1029,7 +1052,7 @@ impl eframe::App for App {
         egui::Panel::bottom("status")
             .frame(
                 egui::Frame::new()
-                    .fill(glass(transparent, 17, 20, 28, 220))
+                    .fill(glass(transparent, 17, 20, 28, 218))
                     .inner_margin(egui::Margin::symmetric(14, 6))
                     .stroke(Stroke::new(1.0, BORDER)),
             )
@@ -1075,7 +1098,7 @@ impl eframe::App for App {
                 .exact_size(280.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(glass(transparent, 16, 19, 27, 210))
+                        .fill(glass(transparent, 16, 19, 27, 214))
                         .inner_margin(egui::Margin::symmetric(14, 14)),
                 )
                 .show(ui, |ui| {
@@ -1091,7 +1114,7 @@ impl eframe::App for App {
                         && let Some(cue) = srt.cues.get(i)
                     {
                         egui::Frame::new()
-                            .fill(glass(transparent, 21, 24, 33, 210))
+                            .fill(glass(transparent, 21, 24, 33, 204))
                             .stroke(Stroke::new(1.0, BORDER))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(egui::Margin::symmetric(12, 10))
@@ -1126,14 +1149,26 @@ impl eframe::App for App {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.add_enabled_ui(self.audio.is_some(), |ui| {
-                                if ui.button("Partir aquí").clicked() {
+                                if ui
+                                    .button("Partir aquí")
+                                    .on_hover_text("Parte el subtítulo en la posición del cabezal")
+                                    .clicked()
+                                {
                                     do_split = true;
                                 }
                             });
-                            if ui.button("Fusionar ↓").clicked() {
+                            if ui
+                                .button("Fusionar ↓")
+                                .on_hover_text("Une el texto con el subtítulo siguiente")
+                                .clicked()
+                            {
                                 do_merge = true;
                             }
-                            if ui.button("Borrar").clicked() {
+                            if ui
+                                .button("Borrar")
+                                .on_hover_text("Elimina este subtítulo")
+                                .clicked()
+                            {
                                 do_delete = true;
                             }
                         });
@@ -1160,13 +1195,37 @@ impl eframe::App for App {
                     ui.add_space(6.0);
                     if let Some(stats) = &self.stats {
                         ui.horizontal(|ui| {
-                            stat_box(ui, &stats.total_words.to_string(), "palabras", TEXT);
-                            stat_box(ui, &stats.matched_words.to_string(), "emparejadas", OK);
+                            stat_box(
+                                ui,
+                                transparent,
+                                &stats.total_words.to_string(),
+                                "palabras",
+                                TEXT,
+                            );
+                            stat_box(
+                                ui,
+                                transparent,
+                                &stats.matched_words.to_string(),
+                                "emparejadas",
+                                OK,
+                            );
                         });
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            stat_box(ui, &stats.missed_words.to_string(), "interpoladas", WARN);
-                            stat_box(ui, &self.warnings.len().to_string(), "advertencias", BAD);
+                            stat_box(
+                                ui,
+                                transparent,
+                                &stats.missed_words.to_string(),
+                                "interpoladas",
+                                WARN,
+                            );
+                            stat_box(
+                                ui,
+                                transparent,
+                                &self.warnings.len().to_string(),
+                                "advertencias",
+                                BAD,
+                            );
                         });
                     } else {
                         ui.label(
@@ -1216,7 +1275,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(glass(transparent, 12, 14, 20, 205))
+                    .fill(glass(transparent, 12, 14, 20, 196))
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(ui, |ui| {
@@ -1385,6 +1444,22 @@ impl eframe::App for App {
                                 self.loop_enabled = !self.loop_enabled;
                                 self.refresh_loop();
                             }
+                            let speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+                            let speed_label = format!("Vel. {:.2}×", self.speed);
+                            if ui
+                                .button(speed_label)
+                                .on_hover_text("Velocidad de reproducción")
+                                .clicked()
+                            {
+                                let idx = speeds
+                                    .iter()
+                                    .position(|s| (*s - self.speed).abs() < 0.01)
+                                    .unwrap_or(2);
+                                self.speed = speeds[(idx + 1) % speeds.len()];
+                                if let Some(p) = &self.player {
+                                    p.set_speed(self.speed);
+                                }
+                            }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.duration > 0.0 {
@@ -1403,7 +1478,7 @@ impl eframe::App for App {
                 // ---- warnings ----
                 if !self.warnings.is_empty() {
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(40, 32, 12))
+                        .fill(glass(transparent, 40, 32, 12, 215))
                         .stroke(Stroke::new(1.0, WARN))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(12, 8))
@@ -1427,7 +1502,23 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Subtítulos").size(13.0).font(bold(13.0)));
                     let count = self.srt.as_ref().map(|s| s.cues.len()).unwrap_or(0);
-                    ui.label(RichText::new(format!("{} cues", count)).size(11.0).color(DIM));
+                    ui.label(RichText::new(format!("{count} cues")).size(11.0).color(DIM));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!self.redo.is_empty(), egui::Button::new("Rehacer"))
+                            .on_hover_text("Rehacer el último cambio")
+                            .clicked()
+                        {
+                            self.redo();
+                        }
+                        if ui
+                            .add_enabled(!self.undo.is_empty(), egui::Button::new("Deshacer"))
+                            .on_hover_text("Deshacer el último cambio")
+                            .clicked()
+                        {
+                            self.undo();
+                        }
+                    });
                 });
                 ui.add_space(4.0);
 
@@ -1522,10 +1613,22 @@ impl eframe::App for App {
                         egui::TextEdit::singleline(&mut self.settings.gemini_model)
                             .desired_width(f32::INFINITY),
                     );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Prompt de Gemini (usá {lyrics} donde va la letra; vacío = por defecto)")
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.settings.gemini_prompt)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(sincro::gemini::DEFAULT_PROMPT),
+                    );
                     ui.add_space(10.0);
                     ui.checkbox(
                         &mut self.settings.transparent_window,
-                        "Ventana translúcida (efecto glass)",
+                        "Ventana translúcida (efecto glass en toda la app)",
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -1544,6 +1647,9 @@ impl eframe::App for App {
                         if ui.button("Cerrar").clicked() {
                             self.show_settings = false;
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new("Sincro 0.1.0 · Rust + egui + whisper-rs").size(10.0).color(DIM));
+                        });
                     });
                 });
             if !open {
@@ -1590,8 +1696,9 @@ impl eframe::App for App {
                                 let key = self.settings.gemini_api_key.clone();
                                 let model = self.settings.gemini_model.clone();
                                 let lyrics = self.gemini_lyrics.clone();
+                                let prompt = self.settings.gemini_prompt.clone();
                                 std::thread::spawn(move || {
-                                    let _ = tx.send(generate_srt(&key, &model, &lyrics));
+                                    let _ = tx.send(generate_srt(&key, &model, &lyrics, &prompt));
                                 });
                             }
                         });
@@ -1614,9 +1721,9 @@ impl eframe::App for App {
     }
 }
 
-fn stat_box(ui: &mut egui::Ui, value: &str, label: &str, color: Color32) {
+fn stat_box(ui: &mut egui::Ui, transparent: bool, value: &str, label: &str, color: Color32) {
     egui::Frame::new()
-        .fill(Color32::from_rgb(21, 24, 33))
+        .fill(glass(transparent, 21, 24, 33, 200))
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(10, 8))

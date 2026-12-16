@@ -4,15 +4,25 @@ use serde_json::{Value, json};
 
 pub const DEFAULT_MODEL: &str = "gemini-2.5-flash";
 
-/// Build the instruction prompt for the model.
-pub fn build_prompt(lyrics: &str) -> String {
-    format!(
-        "Sos un asistente experto en subtítulos. Recibís la letra de una canción o el texto de un audio.\n\
-         Generá el archivo SRT completo con bloques numerados, timestamps de inicio y fin en formato \
-         `HH:MM:SS,mmm --> HH:MM:SS,mmm` y el texto de cada bloque en una o dos líneas. Distribuí los \
-         tiempos de forma proporcional y realista para una canción de entre 3 y 4 minutos.\n\
-         Respondé SOLO con el contenido SRT, sin explicaciones ni bloques de código Markdown.\n\nLetra:\n{lyrics}"
-    )
+/// Default instruction prompt; `{lyrics}` is replaced with the user text.
+pub const DEFAULT_PROMPT: &str = "Sos un asistente experto en subtítulos. Recibís la letra de una canción o el texto de un audio.\n\
+Generá el archivo SRT completo con bloques numerados, timestamps de inicio y fin en formato \
+`HH:MM:SS,mmm --> HH:MM:SS,mmm` y el texto de cada bloque en una o dos líneas. Distribuí los \
+tiempos de forma proporcional y realista para una canción de entre 3 y 4 minutos.\n\
+Respondé SOLO con el contenido SRT, sin explicaciones ni bloques de código Markdown.\n\nLetra:\n{lyrics}";
+
+/// Build the instruction prompt for the model (uses `template` if non-empty).
+pub fn build_prompt(template: &str, lyrics: &str) -> String {
+    let template = if template.trim().is_empty() {
+        DEFAULT_PROMPT
+    } else {
+        template
+    };
+    if template.contains("{lyrics}") {
+        template.replace("{lyrics}", lyrics)
+    } else {
+        format!("{template}\n\n{lyrics}")
+    }
 }
 
 /// Concatenate the text parts of the first candidate of a Gemini response.
@@ -61,7 +71,12 @@ fn http_error(err: ureq::Error) -> String {
 }
 
 /// Call Gemini to generate an SRT file from `lyrics`.
-pub fn generate_srt(api_key: &str, model: &str, lyrics: &str) -> Result<String, String> {
+pub fn generate_srt(
+    api_key: &str,
+    model: &str,
+    lyrics: &str,
+    prompt: &str,
+) -> Result<String, String> {
     if api_key.trim().is_empty() {
         return Err("falta la API key de Gemini (Ajustes)".to_string());
     }
@@ -76,7 +91,7 @@ pub fn generate_srt(api_key: &str, model: &str, lyrics: &str) -> Result<String, 
     let url =
         format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
     let body = json!({
-        "contents": [{ "parts": [{ "text": build_prompt(lyrics) }] }]
+        "contents": [{ "parts": [{ "text": build_prompt(prompt, lyrics) }] }]
     });
     let mut response = ureq::post(&url)
         .header("x-goog-api-key", api_key.trim())
@@ -93,6 +108,19 @@ pub fn generate_srt(api_key: &str, model: &str, lyrics: &str) -> Result<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_replaces_lyrics_placeholder() {
+        assert_eq!(
+            build_prompt("Subtitulá:\n{lyrics}", "hola"),
+            "Subtitulá:\nhola"
+        );
+        assert_eq!(
+            build_prompt("", "hola"),
+            build_prompt(DEFAULT_PROMPT, "hola").as_str()
+        );
+        assert!(build_prompt("Solo esto", "hola").ends_with("Solo esto\n\nhola"));
+    }
 
     #[test]
     fn extracts_concatenated_text_parts() {

@@ -21,6 +21,8 @@ pub struct Settings {
     pub gemini_model: String,
     #[serde(default = "default_true")]
     pub transparent_window: bool,
+    #[serde(default)]
+    pub gemini_prompt: String,
 }
 
 fn default_model() -> String {
@@ -37,6 +39,7 @@ impl Default for Settings {
             gemini_api_key: String::new(),
             gemini_model: default_model(),
             transparent_window: true,
+            gemini_prompt: String::new(),
         }
     }
 }
