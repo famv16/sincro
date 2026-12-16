@@ -1397,6 +1397,7 @@ struct App {
     confirm_delete: Option<String>,
     proj_status: ProjStatusFilter,
     proj_date: ProjDateFilter,
+    settings_scroll_to: Option<usize>,
     clipboard_cue: Option<SrtCue>,
     video: Option<PathBuf>,
     video_frames: Vec<(f64, PathBuf)>,
@@ -1465,6 +1466,7 @@ impl Default for App {
             confirm_delete: None,
             proj_status: ProjStatusFilter::All,
             proj_date: ProjDateFilter::Any,
+            settings_scroll_to: None,
             clipboard_cue: None,
             video: None,
             video_frames: Vec::new(),
@@ -1970,6 +1972,7 @@ impl App {
             ("Deshacer / rehacer", "Ctrl+Z / Ctrl+Y"),
             ("Copiar / pegar", "Ctrl+C / Ctrl+V"),
             ("Guardar", "Ctrl+S"),
+            ("Buscar proyecto", "Ctrl+K"),
         ];
         if ui.available_width() >= 420.0 {
             let col_w = (ui.available_width() - 16.0) / 2.0;
@@ -2015,37 +2018,17 @@ impl App {
             ui.label(RichText::new("Configuración").font(bold(22.0)).color(text()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new("los cambios se aplican al instante")
+                    RichText::new("los cambios se guardan solos")
                         .size(10.5)
                         .color(dim()),
                 );
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Guardar ajustes").size(12.5).color(Color32::WHITE),
-                        )
-                        .fill(accent())
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(17))
-                        .min_size(egui::vec2(0.0, 34.0)),
-                    )
-                    .clicked()
-                {
-                    match save_settings(&self.settings) {
-                        Ok(()) => self.status = "Ajustes guardados".to_string(),
-                        Err(err) => self.status = err,
-                    }
-                }
             });
         });
         ui.add_space(10.0);
 
         let total_w = ui.available_width();
         let narrow = total_w < 800.0;
-        let nav_w = if narrow { 0.0 } else { 168.0 };
         let names = ["Apariencia", "Reproductor", "Whisper", "Gemini", "Datos", "Atajos"];
-        let mut ypos = [0f32; 6];
-        let mut jump: Option<usize> = None;
 
         if narrow {
             ui.horizontal_wrapped(|ui| {
@@ -2063,143 +2046,147 @@ impl App {
                         } else {
                             glass(transparent, 20, 25, 42, 205)
                         })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if active { accent() } else { border() },
-                        ))
+                        .stroke(Stroke::new(1.0, if active { accent() } else { border() }))
                         .corner_radius(CornerRadius::same(13))
                         .min_size(egui::vec2(0.0, 28.0)),
                     );
                     if btn.clicked() {
-                        jump = Some(i);
+                        self.settings_section = i;
+                        self.settings_scroll_to = Some(i);
                     }
                 }
             });
             ui.add_space(10.0);
         }
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    if !narrow {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(nav_w, 10.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(nav_w);
-                                for (i, name) in names.iter().enumerate() {
-                                    let active = self.settings_section == i;
-                                    let resp = ui.add(
-                                        egui::Button::new(
-                                            RichText::new(*name)
-                                                .size(12.5)
-                                                .color(if active { text() } else { muted() }),
-                                        )
-                                        .fill(if active {
-                                            Color32::from_rgba_unmultiplied(124, 108, 246, 66)
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        })
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(11))
-                                        .min_size(egui::vec2(nav_w, 32.0)),
-                                    );
-                                    if resp.clicked() {
-                                        jump = Some(i);
-                                    }
-                                    ui.add_space(2.0);
-                                }
-                            },
+        let full = ui.available_rect_before_wrap();
+        let nav_w = if narrow { 0.0 } else { 168.0 };
+        let gap = if narrow { 0.0 } else { 14.0 };
+        let content_x = full.min.x + nav_w + gap;
+        let content_w = (full.max.x - content_x).max(240.0);
+        let content_rect = egui::Rect::from_min_size(
+            egui::pos2(content_x, full.min.y),
+            egui::vec2(content_w, full.height()),
+        );
+        let nav_rect = egui::Rect::from_min_size(full.min, egui::vec2(nav_w, full.height()));
+        ui.allocate_rect(full, Sense::hover());
+
+        let mut ypos = [0f32; 6];
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    card_frame(transparent)
+                        .inner_margin(egui::Margin::symmetric(18, 16))
+                        .show(ui, |ui| {
+                            ui.set_width((content_w - 36.0).max(200.0));
+                            ypos[0] = ui.cursor().min.y;
+                            self.settings_section(
+                                ui,
+                                "Apariencia",
+                                "Tema y color de la app.",
+                                |s, ui| s.settings_section_apariencia(ui, transparent),
+                            );
+                            ui.add_space(16.0);
+                            settings_divider(ui);
+                            ypos[1] = ui.cursor().min.y;
+                            self.settings_section(
+                                ui,
+                                "Reproductor",
+                                "Velocidad y volumen por defecto.",
+                                |s, ui| s.settings_section_reproductor(ui),
+                            );
+                            ui.add_space(16.0);
+                            settings_divider(ui);
+                            ypos[2] = ui.cursor().min.y;
+                            self.settings_section(
+                                ui,
+                                "Whisper",
+                                "Alineación y transcripción.",
+                                |s, ui| s.settings_section_whisper(ui, transparent),
+                            );
+                            ui.add_space(16.0);
+                            settings_divider(ui);
+                            ypos[3] = ui.cursor().min.y;
+                            self.settings_section(
+                                ui,
+                                "Gemini",
+                                "Generación de SRT con IA.",
+                                |s, ui| s.settings_section_gemini(ui, transparent),
+                            );
+                            ui.add_space(16.0);
+                            settings_divider(ui);
+                            ypos[4] = ui.cursor().min.y;
+                            self.settings_section(
+                                ui,
+                                "Datos",
+                                "Proyectos, carpeta de datos y exportación.",
+                                |s, ui| s.settings_section_datos(ui, transparent),
+                            );
+                            ui.add_space(16.0);
+                            settings_divider(ui);
+                            ypos[5] = ui.cursor().min.y;
+                            self.settings_section(
+                                ui,
+                                "Atajos",
+                                "Teclas del editor.",
+                                |s, ui| s.settings_section_atajos(ui),
+                            );
+                            ui.add_space(10.0);
+                        });
+                    if let Some(j) = self.settings_scroll_to.take() {
+                        self.settings_section = j;
+                        let r = egui::Rect::from_min_size(
+                            egui::pos2(ui.min_rect().left(), ypos[j]),
+                            egui::vec2(ui.available_width(), 1.0),
                         );
-                        ui.add_space(14.0);
+                        ui.scroll_to_rect(r, Some(egui::Align::TOP));
+                    } else {
+                        let top_vis = ui.clip_rect().top() + 60.0;
+                        let mut act = 0usize;
+                        for i in 0..6 {
+                            if ypos[i] <= top_vis {
+                                act = i;
+                            }
+                        }
+                        self.settings_section = act;
                     }
-                    let panel_w = (total_w - if narrow { 0.0 } else { nav_w + 14.0 }).max(240.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(panel_w, 10.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(panel_w);
-                            card_frame(transparent)
-                                .inner_margin(egui::Margin::symmetric(18, 16))
-                                .show(ui, |ui| {
-                                    ui.set_width(panel_w - 36.0);
-                                    ypos[0] = ui.cursor().min.y;
-                                    self.settings_section(
-                                        ui,
-                                        "Apariencia",
-                                        "Tema y color de la app.",
-                                        |s, ui| s.settings_section_apariencia(ui, transparent),
-                                    );
-                                    ui.add_space(16.0);
-                                    settings_divider(ui);
-                                    ypos[1] = ui.cursor().min.y;
-                                    self.settings_section(
-                                        ui,
-                                        "Reproductor",
-                                        "Velocidad y volumen por defecto.",
-                                        |s, ui| s.settings_section_reproductor(ui),
-                                    );
-                                    ui.add_space(16.0);
-                                    settings_divider(ui);
-                                    ypos[2] = ui.cursor().min.y;
-                                    self.settings_section(
-                                        ui,
-                                        "Whisper",
-                                        "Alineación y transcripción.",
-                                        |s, ui| s.settings_section_whisper(ui, transparent),
-                                    );
-                                    ui.add_space(16.0);
-                                    settings_divider(ui);
-                                    ypos[3] = ui.cursor().min.y;
-                                    self.settings_section(
-                                        ui,
-                                        "Gemini",
-                                        "Generación de SRT con IA.",
-                                        |s, ui| s.settings_section_gemini(ui, transparent),
-                                    );
-                                    ui.add_space(16.0);
-                                    settings_divider(ui);
-                                    ypos[4] = ui.cursor().min.y;
-                                    self.settings_section(
-                                        ui,
-                                        "Datos",
-                                        "Proyectos, carpeta de datos y exportación.",
-                                        |s, ui| s.settings_section_datos(ui, transparent),
-                                    );
-                                    ui.add_space(16.0);
-                                    settings_divider(ui);
-                                    ypos[5] = ui.cursor().min.y;
-                                    self.settings_section(
-                                        ui,
-                                        "Atajos",
-                                        "Teclas del editor.",
-                                        |s, ui| s.settings_section_atajos(ui),
-                                    );
-                                    ui.add_space(10.0);
-                                });
-                            if !narrow {
-                                let top_vis = ui.clip_rect().top() + 70.0;
-                                let mut act = 0usize;
-                                for i in 0..6 {
-                                    if ypos[i] <= top_vis {
-                                        act = i;
-                                    }
-                                }
-                                self.settings_section = act;
-                            }
-                            if let Some(j) = jump {
-                                self.settings_section = j;
-                                let r = egui::Rect::from_min_size(
-                                    egui::pos2(ui.min_rect().left(), ypos[j]),
-                                    egui::vec2(ui.available_width(), 1.0),
-                                );
-                                ui.scroll_to_rect(r, Some(egui::Align::TOP));
-                            }
-                        },
-                    );
                 });
-            });
+        });
+
+        if !narrow {
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(nav_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    ui.set_width(nav_w);
+                    for (i, name) in names.iter().enumerate() {
+                        let active = self.settings_section == i;
+                        let resp = ui.add(
+                            egui::Button::new(
+                                RichText::new(*name)
+                                    .size(12.5)
+                                    .color(if active { text() } else { muted() }),
+                            )
+                            .fill(if active {
+                                Color32::from_rgba_unmultiplied(124, 108, 246, 66)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(11))
+                            .min_size(egui::vec2(nav_w, 32.0)),
+                        );
+                        if resp.clicked() {
+                            self.settings_section = i;
+                            self.settings_scroll_to = Some(i);
+                        }
+                        ui.add_space(2.0);
+                    }
+                },
+            );
+        }
     }
 
 
@@ -3746,6 +3733,11 @@ impl eframe::App for App {
                     egui::Key::Delete => {
                         if self.selected.is_some() {
                             self.delete_selected();
+                        }
+                    }
+                    egui::Key::S => {
+                        if self.view == View::Editor {
+                            self.split_at_playhead();
                         }
                     }
                     egui::Key::N => self.add_cue_here(),
