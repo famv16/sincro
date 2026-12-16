@@ -1,28 +1,36 @@
-# sincro
+# Sincro
 
-Native desktop app (Linux and Windows) to align subtitle files (`.srt`) with audio/video soundtracks, written in Rust.
-
-## What it does
-
-Given an audio track and a subtitle file whose timing drifted (different frame rate, cut segments, re-encoded versions), `sincro` re-aligns each subtitle cue to the moment it is actually spoken, using speech recognition as the reference.
+Native desktop app to align subtitle files (SRT) with audio using Whisper.
+Written from scratch in Rust + egui — no browser, no web server, no Python runtime.
 
 ## Stack
 
-- **Language**: Rust, no web stack (no browser, no HTTP server, no HTML).
-- **GUI**: [`egui`](https://github.com/emilk/egui) / `eframe` — immediate-mode native UI.
-- **Speech recognition (planned)**: [`whisper-rs`](https://github.com/tazz4843/whisper-rs) (Whisper bindings).
-- **Alignment**: Needleman-Wunsch sequence alignment with gap interpolation and a per-cue timing policy.
-- **Audio (planned)**: `symphonia` / `cpal` / `rodio`; formats `.wav`, `.mp3`, `.flac`, `.ogg`, `.m4a`.
+- **UI**: egui/eframe 0.38 (custom titlebar, own theme, Inter + JetBrains Mono embedded)
+- **Audio**: symphonia (decode WAV/MP3/FLAC/OGG/M4A → 16 kHz mono f32), cpal (playback with seek and loop)
+- **Speech**: whisper-rs 0.16 (whisper.cpp) with token timestamps grouped into words; ggml model auto-downloaded to `~/.local/share/sincro/models` (default `base`, override with `SINCRO_MODEL=small|tiny|…`)
+- **Alignment**: Needleman-Wunsch word matching, linear gap interpolation, cue timing policy (tail 120 ms, min gap 50 ms, min 700 ms, max 8 s)
+- **Extras**: Gemini SRT generation from lyrics, SRT + WebVTT export, recent projects, undo/redo, cue editing
 
-## Roadmap
+## Phases
 
-- **F0** — skeleton: native window that builds and runs.
-- **F1** — MVP: open audio + SRT, cue table, align with Whisper (with progress), export SRT, algorithm tests.
-- **F2** — editor: waveform, playback, split/merge/undo/reorder.
-- **F3** — parity: Gemini generation, project history, optional vocal separation, VTT export, Linux (.deb/AppImage) and Windows (NSIS) installers.
+- **F0** skeleton ✔ · **F1** domain + UI + Whisper pipeline ✔ · **F2** waveform, playback, editing ✔ · **F3** Gemini, history, VTT, packaging ✔ (vocal separation pending)
 
 ## Run
 
-```sh
-cargo run
+```bash
+cargo run                          # GUI
+cargo run -- file.srt audio.mp3    # GUI with files
+cargo run -- align audio.mp3 file.srt out.srt   # headless CLI
+cargo test                         # 68 unit tests
 ```
+
+## Package
+
+- Linux: `./build/package_linux.sh [--install]` → `dist/sincro-linux-x86_64.tar.gz` (+ `.desktop`, icon, `install.sh`)
+- Windows: `cargo build --release && makensis build\installer_windows.nsi` (NSIS 3.x) → `dist\Sincro-0.1.0-windows-x64-setup.exe`
+
+## Data
+
+- `~/.local/share/sincro/models/` — ggml Whisper models
+- `~/.local/share/sincro/settings.json` — Gemini API key/model, transparency
+- `~/.local/share/sincro/recent.json` — recent projects
