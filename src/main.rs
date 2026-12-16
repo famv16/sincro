@@ -1398,6 +1398,7 @@ struct App {
     proj_status: ProjStatusFilter,
     proj_date: ProjDateFilter,
     settings_scroll_to: Option<usize>,
+    new_pick: Option<u8>,
     clipboard_cue: Option<SrtCue>,
     video: Option<PathBuf>,
     video_frames: Vec<(f64, PathBuf)>,
@@ -1467,6 +1468,7 @@ impl Default for App {
             proj_status: ProjStatusFilter::All,
             proj_date: ProjDateFilter::Any,
             settings_scroll_to: None,
+            new_pick: None,
             clipboard_cue: None,
             video: None,
             video_frames: Vec::new(),
@@ -2217,17 +2219,52 @@ impl App {
     }
 
     fn pick_new_files(&mut self) {
-        if let Some(paths) = rfd::FileDialog::new()
-            .set_title("Elegí el SRT y el audio o video")
-            .add_filter(
-                "SRT y audio/video",
-                &[
-                    "srt", "mp4", "mkv", "webm", "mov", "avi", "mp3", "wav", "flac", "ogg", "m4a",
-                ],
-            )
-            .pick_files()
-        {
-            self.classify_new_files(&paths);
+        const MEDIA: &[&str] = &[
+            "mp4", "mkv", "webm", "mov", "avi", "mp3", "wav", "flac", "ogg", "m4a",
+        ];
+        match self.new_pick.take() {
+            Some(0) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Elegí el SRT")
+                    .add_filter("SRT", &["srt"])
+                    .pick_file()
+                {
+                    self.new_srt = Some(path);
+                    if self.new_name.trim().is_empty()
+                        && let Some(s) = &self.new_srt
+                    {
+                        self.new_name = s
+                            .file_stem()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Proyecto")
+                            .to_string();
+                    }
+                }
+            }
+            Some(1) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Elegí el audio o video")
+                    .add_filter("Audio o video", MEDIA)
+                    .pick_file()
+                {
+                    self.new_media = Some(path);
+                }
+            }
+            _ => {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .set_title("Elegí el SRT y el audio o video")
+                    .add_filter(
+                        "SRT y audio/video",
+                        &[
+                            "srt", "mp4", "mkv", "webm", "mov", "avi", "mp3", "wav", "flac",
+                            "ogg", "m4a",
+                        ],
+                    )
+                    .pick_files()
+                {
+                    self.classify_new_files(&paths);
+                }
+            }
         }
     }
 
@@ -5211,17 +5248,18 @@ impl eframe::App for App {
                     spread: 0,
                     color: Color32::from_black_alpha(150),
                 });
+            let dialog_w = (ctx.content_rect().width() - 64.0).clamp(430.0, 760.0);
             egui::Window::new("nuevo_proyecto")
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
                 .movable(false)
-                .min_width(760.0)
-                .max_width(760.0)
+                .min_width(dialog_w)
+                .max_width(dialog_w)
                 .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .frame(dialog_frame)
                 .show(&ctx, |ui| {
-                    ui.set_width(712.0);
+                    ui.set_width(dialog_w - 48.0);
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.label(RichText::new("Nuevo proyecto").font(bold(20.0)).color(text()));
@@ -5248,21 +5286,43 @@ impl eframe::App for App {
                         });
                     });
                     ui.add_space(10.0);
+                    let drag_count = ctx.input(|i| i.raw.hovered_files.len());
                     let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 206.0),
+                        egui::vec2(ui.available_width(), 214.0),
                         Sense::click(),
                     );
+                    let dragging = drag_count > 0;
+                    let hovered = resp.hovered();
+                    if hovered {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
                     let painter = ui.painter_at(rect);
-                    painter.rect_filled(
-                        rect,
-                        CornerRadius::same(18),
-                        Color32::from_rgba_unmultiplied(124, 108, 246, 24),
-                    );
-                    dashed_rect(
-                        &painter,
-                        rect.shrink(1.0),
-                        Color32::from_rgba_unmultiplied(147, 133, 255, 140),
-                    );
+                    let zone_fill = if dragging {
+                        Color32::from_rgba_unmultiplied(124, 108, 246, 54)
+                    } else if hovered {
+                        Color32::from_rgba_unmultiplied(124, 108, 246, 38)
+                    } else {
+                        Color32::from_rgba_unmultiplied(124, 108, 246, 24)
+                    };
+                    painter.rect_filled(rect, CornerRadius::same(18), zone_fill);
+                    if dragging {
+                        painter.rect_stroke(
+                            rect.shrink(1.0),
+                            CornerRadius::same(18),
+                            Stroke::new(2.2, accent()),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else {
+                        dashed_rect(
+                            &painter,
+                            rect.shrink(1.0),
+                            if hovered {
+                                Color32::from_rgba_unmultiplied(147, 133, 255, 220)
+                            } else {
+                                Color32::from_rgba_unmultiplied(147, 133, 255, 140)
+                            },
+                        );
+                    }
                     let icon_rect = egui::Rect::from_center_size(
                         egui::pos2(rect.center().x, rect.top() + 36.0),
                         egui::vec2(42.0, 42.0),
@@ -5271,27 +5331,38 @@ impl eframe::App for App {
                     painter.text(
                         icon_rect.center(),
                         Align2::CENTER_CENTER,
-                        "⬆",
+                        if dragging { "⬇" } else { "⬆" },
                         FontId::proportional(16.0),
                         Color32::WHITE,
                     );
                     painter.text(
                         egui::pos2(rect.center().x, rect.top() + 70.0),
                         Align2::CENTER_CENTER,
-                        "Arrastrá acá tu SRT y tu audio o video",
+                        if dragging {
+                            "Soltá los archivos acá"
+                        } else {
+                            "Arrastrá acá tu SRT y tu audio o video"
+                        },
                         bold(14.0),
                         text(),
                     );
+                    let sub = if dragging {
+                        format!("{drag_count} archivo(s) listo(s) para soltar")
+                    } else {
+                        "o hacé clic acá y elegilos juntos — o tocá un recuadro para elegir sólo ese"
+                            .to_string()
+                    };
                     painter.text(
                         egui::pos2(rect.center().x, rect.top() + 89.0),
                         Align2::CENTER_CENTER,
-                        "o hacé clic y elegí los dos archivos juntos",
+                        sub,
                         FontId::proportional(11.0),
                         dim(),
                     );
                     let slot_y = rect.top() + 106.0;
-                    let slot_h = 38.0;
+                    let slot_h = 40.0;
                     let slot_w = (rect.width() - 48.0) / 2.0;
+                    let mut slot_clicked = false;
                     for (i, path) in [self.new_srt.clone(), self.new_media.clone()]
                         .into_iter()
                         .enumerate()
@@ -5314,10 +5385,22 @@ impl eframe::App for App {
                                     "MEDIA".to_string()
                                 }
                             });
+                        let slot_resp = ui.interact(
+                            srect,
+                            egui::Id::unique(("newp_slot", i)),
+                            Sense::click(),
+                        );
+                        if slot_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
                         painter.rect_filled(
                             srect,
                             CornerRadius::same(11),
-                            Color32::from_rgb(16, 20, 32),
+                            if slot_resp.hovered() {
+                                Color32::from_rgb(23, 28, 46)
+                            } else {
+                                Color32::from_rgb(16, 20, 32)
+                            },
                         );
                         if filled {
                             painter.rect_stroke(
@@ -5333,7 +5416,11 @@ impl eframe::App for App {
                             dashed_rect(
                                 &painter,
                                 srect,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 46),
+                                if slot_resp.hovered() {
+                                    Color32::from_rgba_unmultiplied(147, 133, 255, 190)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 46)
+                                },
                             );
                         }
                         let badge = egui::Rect::from_min_size(
@@ -5366,14 +5453,51 @@ impl eframe::App for App {
                             FontId::proportional(11.5),
                             if filled { text() } else { dim() },
                         );
+                        let mut cleared = false;
                         if filled {
-                            painter.text(
-                                egui::pos2(srect.right() - 11.0, srect.center().y),
-                                Align2::RIGHT_CENTER,
-                                "✓",
-                                FontId::proportional(11.0),
-                                OK,
+                            let clear_rect = egui::Rect::from_center_size(
+                                egui::pos2(srect.right() - 16.0, srect.center().y),
+                                egui::vec2(20.0, 20.0),
                             );
+                            let clear_resp = ui.interact(
+                                clear_rect,
+                                egui::Id::unique(("newp_clear", i)),
+                                Sense::click(),
+                            );
+                            if clear_resp.hovered() {
+                                painter.circle_filled(clear_rect.center(), 9.0, hover_overlay(28));
+                            }
+                            let cc = clear_rect.center();
+                            let col = if clear_resp.hovered() { text() } else { muted() };
+                            let cs = Stroke::new(1.4, col);
+                            painter.line_segment(
+                                [
+                                    egui::pos2(cc.x - 3.5, cc.y - 3.5),
+                                    egui::pos2(cc.x + 3.5, cc.y + 3.5),
+                                ],
+                                cs,
+                            );
+                            painter.line_segment(
+                                [
+                                    egui::pos2(cc.x + 3.5, cc.y - 3.5),
+                                    egui::pos2(cc.x - 3.5, cc.y + 3.5),
+                                ],
+                                cs,
+                            );
+                            if clear_resp.clicked() {
+                                cleared = true;
+                                slot_clicked = true;
+                                if i == 0 {
+                                    self.new_srt = None;
+                                } else {
+                                    self.new_media = None;
+                                }
+                            }
+                        }
+                        if !cleared && slot_resp.clicked() {
+                            slot_clicked = true;
+                            self.new_pick = Some(i as u8);
+                            pick = true;
                         }
                     }
                     painter.text(
@@ -5383,7 +5507,8 @@ impl eframe::App for App {
                         FontId::proportional(9.5),
                         dim(),
                     );
-                    if resp.clicked() {
+                    if resp.clicked() && !slot_clicked {
+                        self.new_pick = None;
                         pick = true;
                     }
                     ui.add_space(10.0);
@@ -5410,7 +5535,7 @@ impl eframe::App for App {
                         });
                     });
                     ui.add_space(12.0);
-                    let name_w = 400.0;
+                    let name_w = ((dialog_w - 48.0) - 280.0).clamp(200.0, 420.0);
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.set_width(name_w);
@@ -5461,11 +5586,13 @@ impl eframe::App for App {
                                 cancel = true;
                             }
                             if !ready {
-                                ui.label(
-                                    RichText::new("Elegí el SRT y el audio o video")
-                                        .size(10.5)
-                                        .color(dim()),
-                                );
+                                let msg = match (self.new_srt.is_some(), self.new_media.is_some()) {
+                                    (false, false) => "Elegí el SRT y el audio o video",
+                                    (false, true) => "Falta el SRT",
+                                    (true, false) => "Falta el audio o video",
+                                    _ => "",
+                                };
+                                ui.label(RichText::new(msg).size(10.5).color(dim()));
                             }
                         });
                     });
