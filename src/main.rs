@@ -124,6 +124,92 @@ fn surface2(transparent: bool) -> Color32 {
     glass(transparent, r, g, b, 220)
 }
 
+fn window_resize_grips(ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let edge = 6.0;
+    let corner = 12.0;
+    use egui::CursorIcon;
+    use egui::ResizeDirection as RD;
+    let grips: [(egui::Rect, RD, CursorIcon); 8] = [
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(screen.left() + corner, screen.top()),
+                egui::pos2(screen.right() - corner, screen.top() + edge),
+            ),
+            RD::North,
+            CursorIcon::ResizeVertical,
+        ),
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(screen.left() + corner, screen.bottom() - edge),
+                egui::pos2(screen.right() - corner, screen.bottom()),
+            ),
+            RD::South,
+            CursorIcon::ResizeVertical,
+        ),
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(screen.left(), screen.top() + corner),
+                egui::pos2(screen.left() + edge, screen.bottom() - corner),
+            ),
+            RD::West,
+            CursorIcon::ResizeHorizontal,
+        ),
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(screen.right() - edge, screen.top() + corner),
+                egui::pos2(screen.right(), screen.bottom() - corner),
+            ),
+            RD::East,
+            CursorIcon::ResizeHorizontal,
+        ),
+        (
+            egui::Rect::from_min_max(screen.min, screen.min + egui::vec2(corner, corner)),
+            RD::NorthWest,
+            CursorIcon::ResizeNwSe,
+        ),
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(screen.right() - corner, screen.top()),
+                egui::pos2(screen.right(), screen.top() + corner),
+            ),
+            RD::NorthEast,
+            CursorIcon::ResizeNeSw,
+        ),
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(screen.left(), screen.bottom() - corner),
+                egui::pos2(screen.left() + corner, screen.bottom()),
+            ),
+            RD::SouthWest,
+            CursorIcon::ResizeNeSw,
+        ),
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(screen.right() - corner, screen.bottom() - corner),
+                screen.max,
+            ),
+            RD::SouthEast,
+            CursorIcon::ResizeNwSe,
+        ),
+    ];
+    for (i, (rect, dir, cursor)) in grips.iter().enumerate() {
+        let id = egui::Id::unique(("resize_grip", i));
+        let resp = ui.interact(*rect, id, Sense::drag());
+        if resp.hovered() || resp.dragged() {
+            ctx.set_cursor_icon(*cursor);
+        }
+        let pressed = resp.hovered() && ctx.input(|i| i.pointer.primary_pressed());
+        if resp.drag_started() || pressed {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(*dir));
+        }
+    }
+}
+
 fn side_option(
     ui: &mut egui::Ui,
     label: &str,
@@ -2189,55 +2275,89 @@ impl App {
                         if gear.on_hover_text("Configuración").clicked() {
                             self.view = View::Settings;
                         }
-                        ui.add_space(4.0);
-                        let pill = egui::Frame::new()
-                            .fill(glass(transparent, 16, 20, 34, 200))
-                            .stroke(Stroke::new(1.0, border()))
-                            .corner_radius(CornerRadius::same(21))
-                            .inner_margin(egui::Margin::symmetric(14, 0));
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(250.0, 42.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                pill.show(ui, |ui| {
-                                    ui.set_height(42.0);
-                                    ui.horizontal_centered(|ui| {
-                                        let width = if self.proj_search.is_empty() {
-                                            212.0
-                                        } else {
-                                            190.0
-                                        };
-                                        let search = ui.add(
-                                            egui::TextEdit::singleline(&mut self.proj_search)
-                                                .frame(
-                                                    egui::Frame::new()
-                                                        .fill(Color32::TRANSPARENT)
-                                                        .stroke(Stroke::NONE)
-                                                        .inner_margin(egui::Margin::same(0)),
-                                                )
-                                                .margin(egui::Margin::same(0))
-                                                .hint_text("Buscar proyecto…")
-                                                .desired_width(width),
-                                        );
-                                        if std::mem::take(&mut self.focus_search) {
-                                            search.request_focus();
-                                        }
-                                        if !self.proj_search.is_empty() {
-                                            let clear = ui.add(
-                                                egui::Button::new(
-                                                    RichText::new("✕").size(11.0).color(muted()),
-                                                )
-                                                .frame(false)
-                                                .min_size(egui::vec2(22.0, 22.0)),
-                                            );
-                                            if clear.on_hover_text("Limpiar búsqueda").clicked() {
-                                                self.proj_search.clear();
-                                            }
-                                        }
-                                    });
-                                });
-                            },
+                        ui.add_space(6.0);
+                        let (srect, sresp) =
+                            ui.allocate_exact_size(egui::vec2(280.0, 40.0), Sense::click());
+                        let sp = ui.painter_at(srect);
+                        sp.rect(
+                            srect,
+                            CornerRadius::same(20),
+                            glass(transparent, 16, 20, 34, 200),
+                            Stroke::new(
+                                1.0,
+                                if sresp.has_focus() || sresp.hovered() {
+                                    accent()
+                                } else {
+                                    border()
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
                         );
+                        let cy = srect.center().y;
+                        sp.circle_stroke(
+                            egui::pos2(srect.left() + 19.0, cy - 1.0),
+                            5.0,
+                            Stroke::new(1.5, dim()),
+                        );
+                        sp.line_segment(
+                            [
+                                egui::pos2(srect.left() + 22.8, cy + 2.8),
+                                egui::pos2(srect.left() + 26.0, cy + 6.0),
+                            ],
+                            Stroke::new(1.5, dim()),
+                        );
+                        let edit_rect = egui::Rect::from_min_max(
+                            egui::pos2(srect.left() + 34.0, cy - 12.0),
+                            egui::pos2(srect.right() - 30.0, cy + 12.0),
+                        );
+                        let mut edit_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(edit_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        let search = edit_ui.add(
+                            egui::TextEdit::singleline(&mut self.proj_search)
+                                .frame(
+                                    egui::Frame::new()
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .inner_margin(egui::Margin::same(0)),
+                                )
+                                .margin(egui::Margin::same(0))
+                                .hint_text("Buscar proyecto…")
+                                .desired_width(edit_rect.width()),
+                        );
+                        if sresp.clicked() {
+                            search.request_focus();
+                        }
+                        if std::mem::take(&mut self.focus_search) {
+                            search.request_focus();
+                        }
+                        if !self.proj_search.is_empty() {
+                            let clear_rect = egui::Rect::from_center_size(
+                                egui::pos2(srect.right() - 20.0, cy),
+                                egui::vec2(20.0, 20.0),
+                            );
+                            let mut clear_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(clear_rect)
+                                    .layout(egui::Layout::centered_and_justified(
+                                        egui::Direction::LeftToRight,
+                                    )),
+                            );
+                            let clear = clear_ui.add(
+                                egui::Button::new(
+                                    RichText::new("✕").size(11.0).color(muted()),
+                                )
+                                .frame(false),
+                            );
+                            if clear.on_hover_text("Limpiar búsqueda").clicked() {
+                                self.proj_search.clear();
+                            }
+                        }
+                        if sresp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                        }
                     });
                 });
                 ui.add_space(10.0);
@@ -3550,14 +3670,6 @@ impl eframe::App for App {
                             Color32::from_rgba_unmultiplied(124, 108, 246, 44),
                         );
                     }
-                    pill(
-                        ui,
-                        "● autoguardado",
-                        OK,
-                        Color32::from_rgba_unmultiplied(92, 242, 184, 28),
-                    );
-                    ui.add_space(6.0);
-
                     let avail = (ui.available_width() - 100.0).max(0.0);
                     let (_, drag) =
                         ui.allocate_exact_size(egui::vec2(avail, 22.0), Sense::click_and_drag());
@@ -5311,6 +5423,7 @@ impl eframe::App for App {
             }
         }
 
+        window_resize_grips(ui);
     }
 }
 
