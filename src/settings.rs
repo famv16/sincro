@@ -33,6 +33,8 @@ pub struct Settings {
     pub radius: f32,
     #[serde(default = "default_true")]
     pub glow_borders: bool,
+    #[serde(default = "default_blur")]
+    pub blur: f32,
     #[serde(default)]
     pub export_dir: String,
     #[serde(default = "default_true")]
@@ -52,7 +54,11 @@ fn default_opacity() -> f32 {
 }
 
 fn default_radius() -> f32 {
-    14.0
+    16.0
+}
+
+fn default_blur() -> f32 {
+    18.0
 }
 
 fn default_model() -> String {
@@ -75,6 +81,7 @@ impl Default for Settings {
             glass_opacity: default_opacity(),
             radius: default_radius(),
             glow_borders: true,
+            blur: default_blur(),
             export_dir: String::new(),
             ask_export: true,
         }

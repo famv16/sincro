@@ -41,7 +41,7 @@ static P_BORDER: AtomicU32 = AtomicU32::new(0x2B3144);
 static P_SURFACE: AtomicU32 = AtomicU32::new(0x101420);
 static P_SURFACE2: AtomicU32 = AtomicU32::new(0x161B2A);
 static P_OPACITY: AtomicUsize = AtomicUsize::new(86);
-static P_RADIUS: AtomicUsize = AtomicUsize::new(14);
+static P_RADIUS: AtomicUsize = AtomicUsize::new(16);
 static P_GLOW: AtomicBool = AtomicBool::new(true);
 
 fn unpack_color(v: u32) -> Color32 {
@@ -238,6 +238,22 @@ fn apply_theme(ctx: &egui::Context, settings: &Settings) {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
         style.spacing.interact_size.y = 26.0;
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            FontId::new(13.5, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            FontId::new(12.5, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            FontId::new(10.5, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Monospace,
+            FontId::new(11.5, FontFamily::Monospace),
+        );
     });
 }
 
@@ -256,7 +272,7 @@ fn card_frame(transparent: bool) -> egui::Frame {
             },
         ))
         .corner_radius(CornerRadius::same(radius))
-        .inner_margin(egui::Margin::same(14))
+        .inner_margin(egui::Margin::symmetric(14, 12))
         .shadow(egui::Shadow {
             offset: [0, 10],
             blur: 28,
@@ -293,6 +309,56 @@ fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
             .stroke(Stroke::new(1.0, border()))
             .corner_radius(CornerRadius::same(9)),
     )
+}
+
+fn glass_slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    value_text: impl Fn(f32) -> String,
+) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [130.0, 18.0],
+            egui::Label::new(RichText::new(label).size(11.5).color(muted())),
+        );
+        let avail = ui.available_width();
+        let val_w = 58.0;
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail, 20.0), Sense::click_and_drag());
+        let cy = rect.center().y;
+        let x0 = rect.left() + 6.0;
+        let x1 = (rect.right() - val_w).max(x0 + 40.0);
+        let lo = *range.start();
+        let hi = *range.end();
+        if resp.dragged() || resp.clicked() {
+            if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                let t = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                *value = lo + t * (hi - lo);
+            }
+        }
+        let t = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let kx = x0 + t * (x1 - x0);
+        let rail = egui::Rect::from_min_max(egui::pos2(x0, cy - 2.0), egui::pos2(x1, cy + 2.0));
+        ui.painter().rect_filled(rail, 999.0, Color32::from_rgb(27, 34, 51));
+        let fill = egui::Rect::from_min_max(
+            egui::pos2(x0, cy - 2.0),
+            egui::pos2((kx).max(x0 + 2.0), cy + 2.0),
+        );
+        ui.painter().rect_filled(fill, 999.0, accent());
+        ui.painter().circle_filled(egui::pos2(kx, cy), 6.0, Color32::WHITE);
+        let glow = Color32::from_rgba_unmultiplied(accent().r(), accent().g(), accent().b(), 70);
+        ui.painter()
+            .circle_stroke(egui::pos2(kx, cy), 9.0, Stroke::new(1.5, glow));
+        let galley = ui
+            .painter()
+            .layout_no_wrap(value_text(*value), FontId::proportional(11.0), text());
+        ui.painter().galley(
+            egui::pos2(rect.right() - galley.size().x, cy - galley.size().y / 2.0),
+            galley,
+            text(),
+        );
+    });
 }
 
 fn section_label(ui: &mut egui::Ui, text: &str) {
@@ -407,6 +473,102 @@ fn split_two_lines(text: &str, max_chars: usize) -> (String, String) {
         }
     }
     (line1, line2)
+}
+
+fn theme_card(
+    ui: &mut egui::Ui,
+    id: &str,
+    name: &str,
+    desc: &str,
+    bg1: Color32,
+    bg2: Color32,
+    dotc: Color32,
+    active: bool,
+    w: f32,
+    transparent: bool,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 112.0), Sense::click());
+    let p = ui.painter_at(rect);
+    p.rect_filled(
+        rect,
+        CornerRadius::same(11),
+        if active {
+            Color32::from_rgba_unmultiplied(124, 108, 246, 30)
+        } else {
+            surface(transparent)
+        },
+    );
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(11),
+        Stroke::new(
+            if active { 1.6 } else { 1.0 },
+            if active { accent_hover() } else { border() },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let prev = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
+        egui::vec2(rect.width() - 16.0, 54.0),
+    );
+    p.rect_filled(prev, CornerRadius::same(8), bg1);
+    p.rect_filled(
+        egui::Rect::from_min_size(
+            egui::pos2(prev.left() + prev.width() * 0.34, prev.top() + 12.0),
+            egui::vec2(prev.width() * 0.62, prev.height() - 18.0),
+        ),
+        CornerRadius::same(6),
+        bg2,
+    );
+    p.circle_filled(egui::pos2(prev.right() - 12.0, prev.bottom() - 10.0), 5.5, dotc);
+    p.text(
+        egui::pos2(rect.left() + 9.0, prev.bottom() + 16.0),
+        Align2::LEFT_CENTER,
+        name,
+        bold(11.5),
+        text(),
+    );
+    p.text(
+        egui::pos2(rect.left() + 9.0, prev.bottom() + 31.0),
+        Align2::LEFT_CENTER,
+        desc,
+        FontId::proportional(9.0),
+        dim(),
+    );
+    if active {
+        p.text(
+            egui::pos2(rect.right() - 12.0, prev.bottom() + 16.0),
+            Align2::RIGHT_CENTER,
+            "✓",
+            FontId::proportional(11.0),
+            OK,
+        );
+    }
+    let _ = id;
+    resp.clicked()
+}
+
+fn radial_glow(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32) {
+    let n = 40usize;
+    let mut mesh = egui::Mesh::default();
+    let faint = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0);
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: egui::epaint::WHITE_UV,
+        color,
+    });
+    for i in 0..=n {
+        let a = i as f32 / n as f32 * std::f32::consts::TAU;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: center + egui::vec2(a.cos() * radius, a.sin() * radius),
+            uv: egui::epaint::WHITE_UV,
+            color: faint,
+        });
+    }
+    for i in 0..n as u32 {
+        mesh.indices.extend_from_slice(&[0, i + 1, i + 2]);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn dashed_rect(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
@@ -624,7 +786,7 @@ fn draw_timeline(
         );
         if block.width() > 18.0 {
             let clipped = painter.with_clip_rect(block.shrink(1.0));
-            if block.width() > 38.0 {
+            if block.width() > 58.0 {
                 clipped.text(
                     egui::pos2(block.left() + 7.0, block.top() + 13.0),
                     Align2::LEFT_CENTER,
@@ -633,14 +795,21 @@ fn draw_timeline(
                     Color32::from_white_alpha(130),
                 );
             }
-            let chars = ((block.width() - 14.0) / 6.3).max(4.0) as usize;
+            let (font_size, char_w) = if block.width() < 96.0 {
+                (10.0_f32, 5.6_f32)
+            } else if block.width() < 150.0 {
+                (11.0_f32, 6.1_f32)
+            } else {
+                (12.0_f32, 6.6_f32)
+            };
+            let chars = ((block.width() - 8.0) / char_w).max(4.0) as usize;
             let (l1, l2) = split_two_lines(&cue.text, chars);
             if l2.is_empty() {
                 clipped.text(
                     egui::pos2(block.center().x, block.center().y + 4.0),
                     Align2::CENTER_CENTER,
                     l1,
-                    FontId::proportional(12.0),
+                    FontId::proportional(font_size),
                     text_color,
                 );
             } else {
@@ -648,14 +817,14 @@ fn draw_timeline(
                     egui::pos2(block.center().x, block.center().y - 5.0),
                     Align2::CENTER_CENTER,
                     l1,
-                    FontId::proportional(11.0),
+                    FontId::proportional(font_size),
                     text_color,
                 );
                 clipped.text(
                     egui::pos2(block.center().x, block.center().y + 10.0),
                     Align2::CENTER_CENTER,
                     l2,
-                    FontId::proportional(11.0),
+                    FontId::proportional(font_size),
                     text_color,
                 );
             }
@@ -681,14 +850,49 @@ fn draw_timeline(
         );
     }
 
-    // ---- hint de la línea de tiempo ----
-    painter.text(
-        egui::pos2(rect.right() - 4.0, rect.bottom() - 4.0),
-        Align2::RIGHT_BOTTOM,
-        "arrastrar los bloques mueve el cue · la onda queda fija",
-        FontId::proportional(10.0),
-        dim(),
-    );
+    // ---- leyenda ----
+    let mut lx = rect.left() + 2.0;
+    let ly = rect.bottom() - 8.0;
+    for (label, fill, stroke) in [
+        (
+            "anclado",
+            Color32::from_rgba_unmultiplied(99, 102, 241, 70),
+            Color32::from_rgba_unmultiplied(139, 124, 246, 150),
+        ),
+        (
+            "seleccionado",
+            Color32::from_rgba_unmultiplied(124, 108, 246, 140),
+            Color32::from_rgb(219, 226, 255),
+        ),
+        (
+            "interpolado",
+            Color32::from_rgba_unmultiplied(251, 191, 36, 50),
+            Color32::from_rgba_unmultiplied(251, 191, 36, 150),
+        ),
+    ] {
+        let r = egui::Rect::from_min_size(egui::pos2(lx, ly - 5.0), egui::vec2(9.0, 9.0));
+        painter.rect_filled(r, CornerRadius::same(2), fill);
+        painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+        painter.text(
+            egui::pos2(lx + 13.0, ly),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(9.5),
+            dim(),
+        );
+        lx += 13.0 + label.chars().count() as f32 * 5.7 + 14.0;
+    }
+
+    // ---- hint de la línea de tiempo (sólo si hay ancho) ----
+    if width > 600.0 {
+        painter.text(
+            egui::pos2(rect.right() - 4.0, rect.bottom() - 8.0),
+            Align2::RIGHT_BOTTOM,
+            "arrastrar el cuerpo mueve el cue · los bordes lo agrandan o achican",
+            FontId::proportional(10.0),
+            dim(),
+        );
+    }
 
     // ---- playhead over both lanes ----
     if pos >= view.0 && pos <= view.1 {
@@ -932,7 +1136,7 @@ impl Default for App {
             rx: None,
             undo: Vec::new(),
             redo: Vec::new(),
-            applied_transparent: settings.transparent_window,
+            applied_transparent: !settings.transparent_window,
             settings,
             view: View::Projects,
             show_gemini: false,
@@ -1148,6 +1352,294 @@ impl App {
         }
     }
 
+    fn settings_card_reproductor(&mut self, ui: &mut egui::Ui, transparent: bool) {
+        card_frame(transparent).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Reproductor").font(bold(13.5)).color(text()));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Velocidad").size(11.5).color(muted()));
+                let speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+                if ghost_button(ui, &format!("{:.2}×", self.speed)).clicked() {
+                    let idx = speeds
+                        .iter()
+                        .position(|sp| (*sp - self.speed).abs() < 0.01)
+                        .unwrap_or(2);
+                    self.speed = speeds[(idx + 1) % speeds.len()];
+                    if let Some(p) = &self.player {
+                        p.set_speed(self.speed);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Volumen").size(11.5).color(muted()));
+                let before = self.volume;
+                ui.add_sized([140.0, 18.0], egui::Slider::new(&mut self.volume, 0.0..=1.0));
+                if (self.volume - before).abs() > f32::EPSILON {
+                    if self.muted && self.volume > 0.0 {
+                        self.muted = false;
+                    }
+                    self.apply_volume();
+                }
+            });
+            ui.checkbox(&mut self.loop_enabled, "Loop del subtítulo seleccionado");
+        });
+    }
+
+    fn settings_card_whisper(&mut self, ui: &mut egui::Ui, transparent: bool) {
+        card_frame(transparent).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Whisper").font(bold(13.5)).color(text()));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Modelo: {}",
+                    std::env::var("SINCRO_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string())
+                ))
+                .size(11.5)
+                .color(muted()),
+            );
+            ui.label(
+                RichText::new(
+                    "Se descarga automáticamente si falta; se puede cambiar con SINCRO_MODEL.",
+                )
+                .size(10.5)
+                .color(dim()),
+            );
+            ui.add_space(4.0);
+            let resp = ui.add_enabled(
+                self.has_demucs,
+                egui::Checkbox::new(
+                    &mut self.separate_vocals,
+                    "Separar voz antes de transcribir (Demucs)",
+                ),
+            );
+            if !self.has_demucs {
+                resp.on_hover_text("Requiere Demucs instalado (pip install demucs)");
+            }
+        });
+    }
+
+    fn settings_card_gemini(&mut self, ui: &mut egui::Ui, transparent: bool) {
+        card_frame(transparent).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Gemini").font(bold(13.5)).color(text()));
+            ui.add_space(4.0);
+            ui.label(RichText::new("Gemini API key").size(11.0).color(muted()));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings.gemini_api_key)
+                    .password(true)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("AIza…"),
+            );
+            ui.add_space(6.0);
+            ui.label(RichText::new("Modelo").size(11.0).color(muted()));
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("gemini-model")
+                    .selected_text(self.settings.gemini_model.clone())
+                    .show_ui(ui, |ui| {
+                        for m in sincro::gemini::MODEL_CHAIN {
+                            if ui
+                                .selectable_label(self.settings.gemini_model == *m, *m)
+                                .clicked()
+                            {
+                                self.settings.gemini_model = (*m).to_string();
+                            }
+                        }
+                    });
+                if ui
+                    .button("Probar key")
+                    .on_hover_text("Verifica la API key contra Gemini")
+                    .clicked()
+                {
+                    let key = self.settings.gemini_api_key.clone();
+                    let model = self.settings.gemini_model.clone();
+                    let (tx, rx) = channel();
+                    self.test_rx = Some(rx);
+                    self.status = "Probando API key…".to_string();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(test_key(&key, &model));
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Prompt (usá {lyrics} donde va la letra; vacío = por defecto)")
+                    .size(11.0)
+                    .color(muted()),
+            );
+            ui.add(
+                egui::TextEdit::multiline(&mut self.settings.gemini_prompt)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(sincro::gemini::DEFAULT_PROMPT),
+            );
+        });
+    }
+
+    fn settings_card_proyectos(&mut self, ui: &mut egui::Ui, transparent: bool) {
+        card_frame(transparent).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Proyectos, datos y exportación")
+                    .font(bold(13.5))
+                    .color(text()),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Carpeta de datos: ~/.local/share/sincro/")
+                    .size(11.0)
+                    .monospace()
+                    .color(muted()),
+            );
+            if ui.button("Ver proyectos").clicked() {
+                self.view = View::Projects;
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("CARPETA DE EXPORTADOS")
+                    .size(9.5)
+                    .color(dim())
+                    .strong(),
+            );
+            ui.horizontal(|ui| {
+                let hint = self.default_export_dir().to_string_lossy().to_string();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.export_dir)
+                        .hint_text(hint)
+                        .desired_width((ui.available_width() - 80.0).max(120.0)),
+                );
+                if ui.button("Elegir…").clicked()
+                    && let Some(dir) = rfd::FileDialog::new()
+                        .set_title("Carpeta de exportación")
+                        .pick_folder()
+                {
+                    self.settings.export_dir = dir.to_string_lossy().to_string();
+                }
+            });
+            ui.checkbox(
+                &mut self.settings.ask_export,
+                "Preguntar siempre dónde guardar (si está apagado exporta directo a esa carpeta)",
+            );
+        });
+    }
+
+    fn settings_card_atajos(&mut self, ui: &mut egui::Ui, transparent: bool) {
+        card_frame(transparent).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Atajos").font(bold(13.5)).color(text()));
+            ui.add_space(4.0);
+            for (k, v) in [
+                ("Reproducir / pausar", "Espacio"),
+                ("Cue anterior / siguiente", "↑ ↓"),
+                ("Loop del cue", "L"),
+                ("Partir en el cabezal", "S"),
+                ("Agregar / partir", "N"),
+                ("Borrar cue", "Supr"),
+                ("Deshacer / rehacer", "Ctrl+Z / Ctrl+Y"),
+                ("Copiar / pegar", "Ctrl+C / Ctrl+V"),
+                ("Guardar", "Ctrl+S"),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(k).size(11.5).color(muted()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(v).size(10.5).monospace().color(dim()));
+                    });
+                });
+            }
+        });
+    }
+
+    fn settings_apariencia(&mut self, ui: &mut egui::Ui, transparent: bool) {
+        card_frame(transparent).show(ui, |ui| {
+            ui.label(RichText::new("Apariencia").font(bold(13.5)).color(text()));
+            ui.add_space(4.0);
+            let themes: [(&str, &str, &str, Color32, Color32, Color32); 4] = [
+                ("midnight", "Midnight Glass", "vidrio oscuro violeta", Color32::from_rgb(35, 42, 82), Color32::from_rgb(12, 17, 34), Color32::from_rgb(139, 124, 246)),
+                ("aurora", "Aurora", "verde menta profundo", Color32::from_rgb(16, 60, 60), Color32::from_rgb(10, 21, 38), Color32::from_rgb(92, 242, 184)),
+                ("neon", "Neón", "rosa y violeta intenso", Color32::from_rgb(58, 20, 71), Color32::from_rgb(18, 8, 31), Color32::from_rgb(244, 114, 182)),
+                ("light", "Claro", "papel claro de día", Color32::from_rgb(241, 244, 251), Color32::from_rgb(223, 229, 243), Color32::from_rgb(99, 102, 241)),
+            ];
+            let avail = ui.available_width();
+            let mut chosen: Option<&'static str> = None;
+            if avail >= 620.0 {
+                let w = ((avail - 24.0) / 4.0).clamp(120.0, 220.0);
+                ui.horizontal(|ui| {
+                    for (id, name, desc, bg1, bg2, dotc) in themes {
+                        let active = self.settings.theme == id;
+                        if theme_card(ui, id, name, desc, bg1, bg2, dotc, active, w, transparent) {
+                            chosen = Some(id);
+                        }
+                    }
+                });
+            } else {
+                let w = ((avail - 8.0) / 2.0).max(120.0);
+                for row in themes.chunks(2) {
+                    ui.horizontal(|ui| {
+                        for (id, name, desc, bg1, bg2, dotc) in row {
+                            let active = self.settings.theme == *id;
+                            if theme_card(ui, id, name, desc, *bg1, *bg2, *dotc, active, w, transparent) {
+                                chosen = Some(id);
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+            if let Some(id) = chosen {
+                self.settings.theme = id.to_string();
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Color de acento").size(11.5).color(muted()));
+                for (id, c) in [
+                    ("violet", Color32::from_rgb(139, 124, 246)),
+                    ("mint", Color32::from_rgb(92, 242, 184)),
+                    ("amber", Color32::from_rgb(251, 191, 36)),
+                    ("rose", Color32::from_rgb(251, 113, 133)),
+                    ("sky", Color32::from_rgb(56, 189, 248)),
+                ] {
+                    let active = self.settings.accent == id;
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::click());
+                    ui.painter().circle_filled(r.center(), 10.0, c);
+                    if active {
+                        ui.painter().circle_stroke(r.center(), 12.5, Stroke::new(1.6, text()));
+                    }
+                    if resp.clicked() {
+                        self.settings.accent = id.to_string();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.settings.transparent_window,
+                "Ventana translúcida (fondo real transparente del sistema)",
+            );
+            glass_slider_row(
+                ui,
+                "Opacidad del vidrio",
+                &mut self.settings.glass_opacity,
+                0.35..=1.0,
+                |v| format!("{:.0} %", v * 100.0),
+            );
+            glass_slider_row(
+                ui,
+                "Desenfoque del fondo",
+                &mut self.settings.blur,
+                0.0..=40.0,
+                |v| format!("{:.0} px", v),
+            );
+            glass_slider_row(
+                ui,
+                "Redondeo de tarjetas",
+                &mut self.settings.radius,
+                8.0..=22.0,
+                |v| format!("{:.0} px", v),
+            );
+            ui.checkbox(&mut self.settings.glow_borders, "Bordes luminosos");
+        });
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui, transparent: bool) {
         ui.horizontal(|ui| {
             if ghost_button(ui, "← Volver").clicked() {
@@ -1157,12 +1649,18 @@ impl App {
                     View::Projects
                 };
             }
-            ui.label(RichText::new("Configuración").font(bold(15.5)).color(text()));
+            ui.label(RichText::new("Configuración").font(bold(22.0)).color(text()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new("los cambios se aplican al instante").size(10.5).color(dim()));
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Guardar ajustes").strong())
-                            .fill(accent()),
+                        egui::Button::new(
+                            RichText::new("Guardar ajustes").size(12.5).color(Color32::WHITE),
+                        )
+                        .fill(accent())
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(11))
+                        .min_size(egui::vec2(0.0, 34.0)),
                     )
                     .clicked()
                 {
@@ -1173,370 +1671,97 @@ impl App {
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
+
+        let total_w = ui.available_width();
+        let narrow = total_w < 900.0;
+        let nav_w = if narrow { 0.0 } else { 196.0 + 14.0 };
+
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // ---- Apariencia: temas + acento + vidrio ----
-            card_frame(transparent).show(ui, |ui| {
-                ui.label(RichText::new("Apariencia").font(bold(13.5)).color(text()));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    for (id, name, desc, bg1, bg2, dotc) in [
-                        (
-                            "midnight",
-                            "Midnight Glass",
-                            "vidrio oscuro violeta",
-                            Color32::from_rgb(35, 42, 82),
-                            Color32::from_rgb(12, 17, 34),
-                            Color32::from_rgb(139, 124, 246),
-                        ),
-                        (
-                            "aurora",
-                            "Aurora",
-                            "verde menta profundo",
-                            Color32::from_rgb(16, 60, 60),
-                            Color32::from_rgb(10, 21, 38),
-                            Color32::from_rgb(92, 242, 184),
-                        ),
-                        (
-                            "neon",
-                            "Neón",
-                            "rosa y violeta intenso",
-                            Color32::from_rgb(58, 20, 71),
-                            Color32::from_rgb(18, 8, 31),
-                            Color32::from_rgb(244, 114, 182),
-                        ),
-                        (
-                            "light",
-                            "Claro",
-                            "papel claro de día",
-                            Color32::from_rgb(241, 244, 251),
-                            Color32::from_rgb(223, 229, 243),
-                            Color32::from_rgb(99, 102, 241),
-                        ),
-                    ] {
-                        let active = self.settings.theme == id;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(egui::vec2(170.0, 112.0), Sense::click());
-                        let p = ui.painter_at(rect);
-                        p.rect_filled(
-                            rect,
-                            CornerRadius::same(11),
-                            if active {
-                                Color32::from_rgba_unmultiplied(124, 108, 246, 30)
-                            } else {
-                                surface(transparent)
-                            },
-                        );
-                        p.rect_stroke(
-                            rect,
-                            CornerRadius::same(11),
-                            Stroke::new(
-                                if active { 1.6 } else { 1.0 },
-                                if active { accent_hover() } else { border() },
-                            ),
-                            egui::StrokeKind::Inside,
-                        );
-                        let prev = egui::Rect::from_min_size(
-                            egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
-                            egui::vec2(rect.width() - 16.0, 54.0),
-                        );
-                        p.rect_filled(prev, CornerRadius::same(8), bg1);
-                        p.rect_filled(
-                            egui::Rect::from_min_size(
-                                egui::pos2(prev.left() + prev.width() * 0.34, prev.top() + 12.0),
-                                egui::vec2(prev.width() * 0.62, prev.height() - 18.0),
-                            ),
-                            CornerRadius::same(6),
-                            bg2,
-                        );
-                        p.circle_filled(
-                            egui::pos2(prev.right() - 12.0, prev.bottom() - 10.0),
-                            5.5,
-                            dotc,
-                        );
-                        p.text(
-                            egui::pos2(rect.left() + 9.0, prev.bottom() + 16.0),
-                            Align2::LEFT_CENTER,
-                            name,
-                            bold(11.5),
-                            text(),
-                        );
-                        p.text(
-                            egui::pos2(rect.left() + 9.0, prev.bottom() + 31.0),
-                            Align2::LEFT_CENTER,
-                            desc,
-                            FontId::proportional(9.0),
-                            dim(),
-                        );
-                        if active {
-                            p.text(
-                                egui::pos2(rect.right() - 12.0, prev.bottom() + 16.0),
-                                Align2::RIGHT_CENTER,
-                                "✓",
-                                FontId::proportional(11.0),
-                                OK,
-                            );
-                        }
-                        if resp.clicked() {
-                            self.settings.theme = id.to_string();
-                        }
-                    }
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Color de acento").size(11.5).color(muted()));
-                    for (id, c) in [
-                        ("violet", Color32::from_rgb(139, 124, 246)),
-                        ("mint", Color32::from_rgb(92, 242, 184)),
-                        ("amber", Color32::from_rgb(251, 191, 36)),
-                        ("rose", Color32::from_rgb(251, 113, 133)),
-                        ("sky", Color32::from_rgb(56, 189, 248)),
-                    ] {
-                        let active = self.settings.accent == id;
-                        let (r, resp) =
-                            ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::click());
-                        ui.painter().circle_filled(r.center(), 10.0, c);
-                        if active {
-                            ui.painter()
-                                .circle_stroke(r.center(), 12.5, Stroke::new(1.6, text()));
-                        }
-                        if resp.clicked() {
-                            self.settings.accent = id.to_string();
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                ui.checkbox(
-                    &mut self.settings.transparent_window,
-                    "Ventana translúcida (fondo real transparente del sistema)",
-                );
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Opacidad del vidrio").size(11.5).color(muted()));
-                    ui.add(
-                        egui::Slider::new(&mut self.settings.glass_opacity, 0.35..=1.0)
-                            .show_value(true),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Redondeo de tarjetas").size(11.5).color(muted()));
-                    ui.add(
-                        egui::Slider::new(&mut self.settings.radius, 8.0..=22.0).show_value(true),
-                    );
-                });
-                ui.checkbox(&mut self.settings.glow_borders, "Bordes luminosos");
-            });
-            ui.add_space(8.0);
-
-            // ---- Reproductor ----
-            card_frame(transparent).show(ui, |ui| {
-                ui.label(RichText::new("Reproductor").font(bold(13.5)).color(text()));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Velocidad").size(11.5).color(muted()));
-                    let speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
-                    if ghost_button(ui, &format!("{:.2}×", self.speed)).clicked() {
-                        let idx = speeds
-                            .iter()
-                            .position(|sp| (*sp - self.speed).abs() < 0.01)
-                            .unwrap_or(2);
-                        self.speed = speeds[(idx + 1) % speeds.len()];
-                        if let Some(p) = &self.player {
-                            p.set_speed(self.speed);
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Volumen").size(11.5).color(muted()));
-                    let before = self.volume;
-                    ui.add_sized([140.0, 18.0], egui::Slider::new(&mut self.volume, 0.0..=1.0));
-                    if (self.volume - before).abs() > f32::EPSILON {
-                        if self.muted && self.volume > 0.0 {
-                            self.muted = false;
-                        }
-                        self.apply_volume();
-                    }
-                });
-                ui.checkbox(&mut self.loop_enabled, "Loop del subtítulo seleccionado");
-            });
-            ui.add_space(8.0);
-
-            // ---- Whisper ----
-            card_frame(transparent).show(ui, |ui| {
-                ui.label(RichText::new("Whisper").font(bold(13.5)).color(text()));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Modelo: {}",
-                        std::env::var("SINCRO_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string())
-                    ))
-                    .size(11.5)
-                    .color(muted()),
-                );
-                ui.label(
-                    RichText::new(
-                        "Se descarga automáticamente en la carpeta de datos si falta; se puede cambiar con la variable SINCRO_MODEL.",
-                    )
-                    .size(10.5)
-                    .color(dim()),
-                );
-                ui.add_space(4.0);
-                let resp = ui.add_enabled(
-                    self.has_demucs,
-                    egui::Checkbox::new(
-                        &mut self.separate_vocals,
-                        "Separar voz antes de transcribir (Demucs)",
-                    ),
-                );
-                if !self.has_demucs {
-                    resp.on_hover_text("Requiere Demucs instalado (pip install demucs)");
-                } else {
-                    resp.on_hover_text(
-                        "Separa la voz del instrumental con Demucs antes de transcribir (más lento)",
-                    );
-                }
-            });
-            ui.add_space(8.0);
-
-            // ---- Gemini ----
-            card_frame(transparent).show(ui, |ui| {
-                ui.label(RichText::new("Gemini").font(bold(13.5)).color(text()));
-                ui.add_space(4.0);
-                ui.label(RichText::new("Gemini API key").size(11.0).color(muted()));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.settings.gemini_api_key)
-                        .password(true)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("AIza…"),
-                );
-                ui.add_space(6.0);
-                ui.label(RichText::new("Modelo").size(11.0).color(muted()));
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("gemini-model")
-                        .selected_text(self.settings.gemini_model.clone())
-                        .show_ui(ui, |ui| {
-                            for m in sincro::gemini::MODEL_CHAIN {
-                                if ui
-                                    .selectable_label(self.settings.gemini_model == *m, *m)
-                                    .clicked()
-                                {
-                                    self.settings.gemini_model = (*m).to_string();
-                                }
+            ui.horizontal_top(|ui| {
+                if !narrow {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(196.0, 10.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(196.0);
+                            for (label, active) in [
+                                ("🎨  Apariencia", true),
+                                ("▶  Reproductor", false),
+                                ("🎙  Whisper", false),
+                                ("✨  Gemini", false),
+                                ("📁  Proyectos", false),
+                                ("⌨  Atajos", false),
+                            ] {
+                                ui.add(
+                                    egui::Button::new(
+                                        RichText::new(label)
+                                            .size(12.5)
+                                            .color(if active { text() } else { muted() }),
+                                    )
+                                    .fill(if active {
+                                        Color32::from_rgba_unmultiplied(124, 108, 246, 40)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(11))
+                                    .min_size(egui::vec2(196.0, 30.0)),
+                                );
+                                ui.add_space(2.0);
                             }
-                        });
-                    if ui
-                        .button("Probar key")
-                        .on_hover_text("Verifica la API key contra Gemini")
-                        .clicked()
-                    {
-                        let key = self.settings.gemini_api_key.clone();
-                        let model = self.settings.gemini_model.clone();
-                        let (tx, rx) = channel();
-                        self.test_rx = Some(rx);
-                        self.status = "Probando API key…".to_string();
-                        std::thread::spawn(move || {
-                            let _ = tx.send(test_key(&key, &model));
-                        });
-                    }
-                });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        "Prompt de Gemini (usá {lyrics} donde va la letra; vacío = por defecto)",
-                    )
-                    .size(11.0)
-                    .color(muted()),
-                );
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.settings.gemini_prompt)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(sincro::gemini::DEFAULT_PROMPT),
-                );
-            });
-            ui.add_space(8.0);
-
-            // ---- Proyectos, datos y exportación ----
-            card_frame(transparent).show(ui, |ui| {
-                ui.label(
-                    RichText::new("Proyectos, datos y exportación")
-                        .font(bold(13.5))
-                        .color(text()),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Carpeta de datos: ~/.local/share/sincro/")
-                        .size(11.0)
-                        .monospace()
-                        .color(muted()),
-                );
-                if ui.button("Ver proyectos").clicked() {
-                    self.view = View::Projects;
-                }
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("CARPETA DONDE SE GUARDAN LOS ARCHIVOS EXPORTADOS")
-                        .size(9.5)
-                        .color(dim())
-                        .strong(),
-                );
-                ui.horizontal(|ui| {
-                    let hint = self.default_export_dir().to_string_lossy().to_string();
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.export_dir)
-                            .hint_text(hint)
-                            .desired_width(380.0),
+                        },
                     );
-                    if ui.button("Elegir…").clicked()
-                        && let Some(dir) = rfd::FileDialog::new()
-                            .set_title("Carpeta de exportación")
-                            .pick_folder()
-                    {
-                        self.settings.export_dir = dir.to_string_lossy().to_string();
-                    }
-                });
-                ui.checkbox(
-                    &mut self.settings.ask_export,
-                    "Preguntar siempre dónde guardar cada exportación (si está apagado, exporta directo a esa carpeta)",
-                );
-            });
-            ui.add_space(8.0);
-
-            // ---- Atajos ----
-            card_frame(transparent).show(ui, |ui| {
-                ui.label(RichText::new("Atajos").font(bold(13.5)).color(text()));
-                ui.add_space(4.0);
-                for (k, v) in [
-                    ("Reproducir / pausar", "Espacio"),
-                    ("Cue anterior / siguiente", "↑ ↓"),
-                    ("Loop del cue", "L"),
-                    ("Partir en el cabezal", "S"),
-                    ("Agregar / partir", "N"),
-                    ("Borrar cue", "Supr"),
-                    ("Deshacer / rehacer", "Ctrl+Z / Ctrl+Y"),
-                    ("Copiar / pegar", "Ctrl+C / Ctrl+V"),
-                    ("Guardar", "Ctrl+S"),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(k).size(11.5).color(muted()));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(v).size(10.5).monospace().color(dim()));
-                        });
-                    });
+                    ui.add_space(14.0);
                 }
-            });
-            ui.add_space(8.0);
-
-            // ---- Acerca de ----
-            card_frame(transparent).show(ui, |ui| {
-                ui.label(RichText::new("Acerca de Sincro").font(bold(13.5)).color(text()));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "v{} — alineador de subtítulos nativo en Rust + egui + whisper-rs. Vista previa de video con ffmpeg (opcional) y separación vocal con Demucs (opcional).",
-                        env!("CARGO_PKG_VERSION")
-                    ))
-                    .size(11.0)
-                    .color(muted()),
+                let content_w = (total_w - nav_w - 4.0).max(240.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_w, 10.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(content_w);
+                        self.settings_apariencia(ui, transparent);
+                        ui.add_space(10.0);
+                        if content_w < 700.0 {
+                            self.settings_card_reproductor(ui, transparent);
+                            ui.add_space(10.0);
+                            self.settings_card_whisper(ui, transparent);
+                            ui.add_space(10.0);
+                            self.settings_card_gemini(ui, transparent);
+                            ui.add_space(10.0);
+                            self.settings_card_proyectos(ui, transparent);
+                            ui.add_space(10.0);
+                            self.settings_card_atajos(ui, transparent);
+                        } else {
+                            let half = ((content_w - 12.0) / 2.0).max(240.0);
+                            ui.horizontal_top(|ui| {
+                                ui.allocate_ui_with_layout(egui::vec2(half, 10.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    ui.set_width(half);
+                                    self.settings_card_reproductor(ui, transparent);
+                                });
+                                ui.add_space(12.0);
+                                ui.allocate_ui_with_layout(egui::vec2(half, 10.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    ui.set_width(half);
+                                    self.settings_card_whisper(ui, transparent);
+                                });
+                            });
+                            ui.add_space(10.0);
+                            ui.horizontal_top(|ui| {
+                                ui.allocate_ui_with_layout(egui::vec2(half, 10.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    ui.set_width(half);
+                                    self.settings_card_gemini(ui, transparent);
+                                });
+                                ui.add_space(12.0);
+                                ui.allocate_ui_with_layout(egui::vec2(half, 10.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    ui.set_width(half);
+                                    self.settings_card_proyectos(ui, transparent);
+                                });
+                            });
+                            ui.add_space(10.0);
+                            self.settings_card_atajos(ui, transparent);
+                        }
+                        ui.add_space(10.0);
+                    },
                 );
             });
         });
@@ -1650,17 +1875,43 @@ impl App {
     fn projects_page(&mut self, ui: &mut egui::Ui, transparent: bool) {
         // ---- cabecera ----
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Proyectos").font(bold(22.0)).color(text()));
-            ui.label(
-                RichText::new(format!("{} guardados", self.projects.len()))
-                    .size(11.5)
-                    .color(dim()),
-            );
+            ui.label(RichText::new("Proyectos").font(bold(24.0)).color(text()));
+            if ui.available_width() > 700.0 {
+                ui.add_space(2.0);
+                ui.vertical(|ui| {
+                    ui.add_space(9.0);
+                    ui.label(
+                        RichText::new(
+                            "Elegí un proyecto para editar sus subtítulos, o creá uno nuevo con tu SRT y tu audio o video.",
+                        )
+                        .size(13.0)
+                        .color(muted()),
+                    );
+                });
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary_button(ui, "＋ Nuevo proyecto").clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("＋ Nuevo proyecto").size(12.5).color(Color32::WHITE))
+                            .fill(accent())
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(11))
+                            .min_size(egui::vec2(0.0, 34.0)),
+                    )
+                    .clicked()
+                {
                     self.reset_new_project();
                 }
-                if ghost_button(ui, "⚙ Configuración").clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("⚙ Configuración").size(12.5).color(text()))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0, border()))
+                            .corner_radius(CornerRadius::same(11))
+                            .min_size(egui::vec2(0.0, 34.0)),
+                    )
+                    .clicked()
+                {
                     self.view = View::Settings;
                 }
             });
@@ -1669,14 +1920,31 @@ impl App {
 
         // ---- búsqueda y filtros ----
         ui.horizontal(|ui| {
-            let search = ui.add(
-                egui::TextEdit::singleline(&mut self.proj_search)
-                    .hint_text("🔍  Buscar proyecto, archivo o ruta…  (Ctrl+K)")
-                    .desired_width(340.0),
-            );
-            if std::mem::take(&mut self.focus_search) {
-                search.request_focus();
-            }
+            egui::Frame::new()
+                .fill(glass(transparent, 10, 13, 22, 150))
+                .stroke(Stroke::new(1.0, border()))
+                .corner_radius(CornerRadius::same(11))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("🔍").size(11.0).color(dim()));
+                        let search = ui.add(
+                            egui::TextEdit::singleline(&mut self.proj_search)
+                                .frame(
+                                    egui::Frame::new()
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .inner_margin(egui::Margin::same(2)),
+                                )
+                                .hint_text("Buscar proyecto, archivo o ruta…")
+                                .desired_width(250.0),
+                        );
+                        if std::mem::take(&mut self.focus_search) {
+                            search.request_focus();
+                        }
+                        ui.label(RichText::new("Ctrl K").size(9.0).color(dim()));
+                    });
+                });
             egui::ComboBox::from_id_salt("proj-date")
                 .selected_text(match self.proj_date {
                     DateFilter::Any => "Cualquier fecha",
@@ -1728,7 +1996,8 @@ impl App {
                             Stroke::new(1.0, Color32::from_rgba_unmultiplied(124, 108, 246, 140))
                         } else {
                             Stroke::new(1.0, border())
-                        }),
+                        })
+                        .corner_radius(CornerRadius::same(15)),
                     );
                     if resp.clicked() {
                         self.proj_filter = f;
@@ -1818,8 +2087,20 @@ impl App {
                 );
                 ui.add_space(8.0);
             }
-            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-            let card_w = ((ui.available_width() - 36.0) / 4.0).max(190.0);
+            let avail_w = ui.available_width();
+            let cols: usize = if avail_w >= 900.0 {
+                4
+            } else if avail_w >= 660.0 {
+                3
+            } else if avail_w >= 430.0 {
+                2
+            } else {
+                1
+            };
+            let gap = 12.0;
+            let card_w =
+                ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(180.0);
+            ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
             ui.horizontal_wrapped(|ui| {
                 // ---- tarjeta «Nuevo proyecto» ----
                 let (nrect, nresp) =
@@ -2812,6 +3093,14 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.settings.transparent_window {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            visuals.panel_fill.to_normalized_gamma_f32()
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         apply_theme(&ctx, &self.settings);
@@ -3008,6 +3297,12 @@ impl eframe::App for App {
                             Color32::from_rgba_unmultiplied(124, 108, 246, 44),
                         );
                     }
+                    pill(
+                        ui,
+                        "● autoguardado",
+                        OK,
+                        Color32::from_rgba_unmultiplied(92, 242, 184, 28),
+                    );
                     ui.add_space(6.0);
 
                     let avail = (ui.available_width() - 100.0).max(0.0);
@@ -3334,9 +3629,26 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::new()
                     .fill(glass(transparent, 7, 10, 20, 190))
-                    .inner_margin(egui::Margin::same(14)),
+                    .inner_margin(egui::Margin::symmetric(18, 14)),
             )
             .show(ui, |ui| {
+                if self.settings.theme != "light" {
+                    let screen = ui.max_rect();
+                    let p = ui.painter().clone();
+                    let a = accent();
+                    radial_glow(
+                        &p,
+                        egui::pos2(screen.right() - 140.0, screen.top() - 40.0),
+                        540.0,
+                        Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 44),
+                    );
+                    radial_glow(
+                        &p,
+                        egui::pos2(screen.left() + 60.0, screen.bottom() + 60.0),
+                        420.0,
+                        Color32::from_rgba_unmultiplied(92, 242, 184, 22),
+                    );
+                }
                 match self.view {
                     View::Projects => {
                         self.projects_page(ui, transparent);
@@ -4187,6 +4499,17 @@ impl eframe::App for App {
                                         .monospace()
                                         .color(text()),
                                     );
+                                    if ui.available_width() > 420.0 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "vista {} – {}",
+                                                ms_to_timestamp((view.0 * 1000.0) as i64),
+                                                ms_to_timestamp((view.1 * 1000.0) as i64)
+                                            ))
+                                            .size(10.0)
+                                            .color(dim()),
+                                        );
+                                    }
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -4626,6 +4949,20 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // ---- una sola instancia ----
+    let data_dir = sincro::settings::app_data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    let lock_path = data_dir.join("instance.pid");
+    if let Ok(raw) = std::fs::read_to_string(&lock_path)
+        && let Ok(pid) = raw.trim().parse::<u32>()
+        && pid != std::process::id()
+        && std::path::Path::new(&format!("/proc/{pid}")).exists()
+    {
+        eprintln!("Sincro ya está abierto (pid {pid}).");
+        std::process::exit(0);
+    }
+    let _ = std::fs::write(&lock_path, std::process::id().to_string());
+
     let initial_srt = args.first().map(PathBuf::from);
     let initial_audio = args.get(1).map(PathBuf::from);
     let settings = load_settings();
@@ -4639,12 +4976,15 @@ fn main() -> eframe::Result {
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Sincro",
         options,
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
             let mut app = App::default();
+            if std::env::var("SINCRO_START").as_deref() == Ok("settings") {
+                app.view = View::Settings;
+            }
             let has_files = initial_srt.is_some() || initial_audio.is_some();
             if let Some(path) = initial_srt {
                 app.open_srt(path);
@@ -4657,5 +4997,7 @@ fn main() -> eframe::Result {
             }
             Ok(Box::new(app))
         }),
-    )
+    );
+    let _ = std::fs::remove_file(&lock_path);
+    result
 }
