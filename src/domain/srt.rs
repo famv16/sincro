@@ -49,7 +49,8 @@ fn timestamp_to_ms(timestamp: &str) -> Option<i64> {
     Some(h * 3_600_000 + m * 60_000 + s * 1_000 + ms)
 }
 
-fn ms_to_timestamp(ms: i64) -> String {
+/// Format milliseconds as an SRT timestamp (`HH:MM:SS,mmm`).
+pub fn ms_to_timestamp(ms: i64) -> String {
     let h = ms / 3_600_000;
     let rest = ms % 3_600_000;
     let m = rest / 60_000;
