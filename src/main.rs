@@ -1766,21 +1766,15 @@ impl App {
         ui.add_space(10.0);
         switch_row(ui, "Ventana translúcida", &mut self.settings.transparent_window);
         ui.add_space(8.0);
+        let mut transparency = 1.0 - self.settings.glass_opacity;
         glass_slider_row(
             ui,
-            "Opacidad",
-            &mut self.settings.glass_opacity,
-            0.35..=1.0,
+            "Transparencia",
+            &mut transparency,
+            0.0..=0.65,
             |v| format!("{:.0} %", v * 100.0),
         );
-        ui.add_space(6.0);
-        glass_slider_row(
-            ui,
-            "Desenfoque",
-            &mut self.settings.blur,
-            0.0..=40.0,
-            |v| format!("{:.0} px", v),
-        );
+        self.settings.glass_opacity = (1.0 - transparency).clamp(0.35, 1.0);
         ui.add_space(6.0);
         glass_slider_row(
             ui,
