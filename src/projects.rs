@@ -18,6 +18,8 @@ pub struct Project {
     pub video: Option<String>,
     #[serde(default)]
     pub modified: u64,
+    #[serde(default)]
+    pub aligned: bool,
 }
 
 pub fn projects_dir() -> PathBuf {
@@ -214,6 +216,7 @@ mod tests {
             audio: Some("/tmp/clip.wav".to_string()),
             video: None,
             modified: 0,
+            aligned: false,
         }
     }
 
