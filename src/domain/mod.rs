@@ -1,3 +1,4 @@
+pub mod aligner;
 pub mod cue_timing;
 pub mod interpolator;
 pub mod matcher;

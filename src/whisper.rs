@@ -1,0 +1,159 @@
+//! Whisper integration: model download and word-level transcription with whisper-rs.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+use crate::domain::models::AlignedWord;
+
+/// Default model ("base", multilingual, ~148 MB).
+pub const DEFAULT_MODEL: &str = "base";
+
+/// Directory where ggml model files are stored.
+pub fn models_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("sincro").join("models")
+}
+
+pub fn model_path(name: &str) -> PathBuf {
+    models_dir().join(format!("ggml-{name}.bin"))
+}
+
+/// Download the ggml model if it is missing. `progress(done_bytes, total_bytes)`.
+pub fn ensure_model(
+    name: &str,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    let path = model_path(name);
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 1_000_000 {
+            return Ok(path);
+        }
+    }
+    std::fs::create_dir_all(models_dir())
+        .map_err(|e| format!("no se pudo crear el directorio de modelos: {e}"))?;
+    let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{name}.bin");
+    let mut response = ureq::get(&url)
+        .call()
+        .map_err(|e| format!("no se pudo descargar el modelo {name}: {e}"))?;
+    let total = response.body().content_length();
+    let mut reader = response.body_mut().as_reader();
+    let tmp_path = path.with_extension("bin.part");
+    let mut file = std::fs::File::create(&tmp_path)
+        .map_err(|e| format!("no se pudo crear {tmp_path:?}: {e}"))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut done: u64 = 0;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("error descargando el modelo: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("error escribiendo el modelo: {e}"))?;
+        done += n as u64;
+        progress(done, total);
+    }
+    drop(file);
+    std::fs::rename(&tmp_path, &path).map_err(|e| format!("error moviendo el modelo: {e}"))?;
+    Ok(path)
+}
+
+/// Transcribe 16 kHz mono f32 samples into word-level `AlignedWord`s.
+///
+/// Word timestamps come from Whisper token timestamps (centiseconds in
+/// whisper.cpp). `on_progress` receives whisper's progress percentage (0..100).
+pub fn transcribe_words(
+    samples: &[f32],
+    model: &Path,
+    on_progress: Arc<dyn Fn(i32) + Send + Sync>,
+) -> Result<Vec<AlignedWord>, String> {
+    let ctx = WhisperContext::new_with_params(model, WhisperContextParameters::default())
+        .map_err(|e| format!("no se pudo cargar el modelo de Whisper: {e}"))?;
+    let mut state = ctx
+        .create_state()
+        .map_err(|e| format!("no se pudo iniciar Whisper: {e}"))?;
+
+    let mut params = FullParams::new(SamplingStrategy::BeamSearch {
+        beam_size: 5,
+        patience: -1.0,
+    });
+    params.set_n_threads(num_threads());
+    params.set_language(None); // auto-detect
+    params.set_translate(false);
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    params.set_token_timestamps(true);
+    params.set_suppress_blank(true);
+    let cb = on_progress.clone();
+    params.set_progress_callback_safe(move |p: i32| cb(p));
+
+    state
+        .full(params, samples)
+        .map_err(|e| format!("Whisper falló: {e}"))?;
+
+    let mut words: Vec<AlignedWord> = Vec::new();
+    let mut current: Option<(String, f64, f64, f64, usize)> = None;
+
+    for segment in state.as_iter() {
+        for i in 0..segment.n_tokens() {
+            let Some(token) = segment.get_token(i) else {
+                continue;
+            };
+            let text = token
+                .to_str_lossy()
+                .map(|c| c.to_string())
+                .unwrap_or_default();
+            if text.is_empty() || text.starts_with("[_") {
+                continue;
+            }
+            let data = token.token_data();
+            // whisper.cpp token timestamps are in centiseconds.
+            let start = data.t0 as f64 * 0.01;
+            let end = data.t1 as f64 * 0.01;
+            let prob = data.p as f64;
+
+            let starts_word = text.starts_with(' ') || current.is_none();
+            if starts_word {
+                if let Some(w) = current.take() {
+                    words.push(finish_word(w));
+                }
+                current = Some((text.trim_start().to_string(), start, end, prob, 1));
+            } else if let Some(w) = current.as_mut() {
+                w.0.push_str(&text);
+                w.2 = w.2.max(end);
+                w.3 += prob;
+                w.4 += 1;
+            }
+        }
+    }
+    if let Some(w) = current.take() {
+        words.push(finish_word(w));
+    }
+
+    words.retain(|w| w.text.chars().any(|c| c.is_alphanumeric()));
+    Ok(words)
+}
+
+fn finish_word((text, start, end, prob_sum, count): (String, f64, f64, f64, usize)) -> AlignedWord {
+    AlignedWord {
+        text: text.trim().to_string(),
+        start,
+        end,
+        confidence: prob_sum / count.max(1) as f64,
+    }
+}
+
+fn num_threads() -> i32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(8) as i32)
+        .unwrap_or(4)
+}
