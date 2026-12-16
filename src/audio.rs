@@ -129,6 +129,29 @@ fn resample_linear(input: &[f32], src_rate: u32) -> Vec<f32> {
     out
 }
 
+/// Bucket the waveform into `buckets` peak amplitudes (0..1) for drawing.
+pub fn compute_peaks(samples: &[f32], buckets: usize) -> Vec<f32> {
+    if buckets == 0 || samples.is_empty() {
+        return Vec::new();
+    }
+    let mut peaks = vec![0f32; buckets];
+    for (i, &sample) in samples.iter().enumerate() {
+        let bucket = ((i * buckets) / samples.len()).min(buckets - 1);
+        let v = sample.abs();
+        if v > peaks[bucket] {
+            peaks[bucket] = v;
+        }
+    }
+    // Normalize to the loudest peak so quiet files still fill the waveform.
+    let max = peaks.iter().cloned().fold(0f32, f32::max);
+    if max > 0.0 {
+        for p in peaks.iter_mut() {
+            *p = (*p / max).clamp(0.0, 1.0);
+        }
+    }
+    peaks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
