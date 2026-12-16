@@ -23,6 +23,36 @@ pub struct Settings {
     pub transparent_window: bool,
     #[serde(default)]
     pub gemini_prompt: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_accent")]
+    pub accent: String,
+    #[serde(default = "default_opacity")]
+    pub glass_opacity: f32,
+    #[serde(default = "default_radius")]
+    pub radius: f32,
+    #[serde(default = "default_true")]
+    pub glow_borders: bool,
+    #[serde(default)]
+    pub export_dir: String,
+    #[serde(default = "default_true")]
+    pub ask_export: bool,
+}
+
+fn default_theme() -> String {
+    "midnight".to_string()
+}
+
+fn default_accent() -> String {
+    "violet".to_string()
+}
+
+fn default_opacity() -> f32 {
+    0.86
+}
+
+fn default_radius() -> f32 {
+    14.0
 }
 
 fn default_model() -> String {
@@ -40,6 +70,13 @@ impl Default for Settings {
             gemini_model: default_model(),
             transparent_window: true,
             gemini_prompt: String::new(),
+            theme: default_theme(),
+            accent: default_accent(),
+            glass_opacity: default_opacity(),
+            radius: default_radius(),
+            glow_borders: true,
+            export_dir: String::new(),
+            ask_export: true,
         }
     }
 }
