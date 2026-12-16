@@ -38,10 +38,18 @@ pub fn load_mono_16k(path: &Path) -> Result<Vec<f32>, String> {
         .map_err(|e| format!("formato de audio no reconocido: {e}"))?;
 
     let mut format = probed.format;
+    // Prefer a real audio track (has a sample rate): video containers carry
+    // a video track first, and only audio codec params expose the sample rate.
     let track = format
         .tracks()
         .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some())
+        .or_else(|| {
+            format
+                .tracks()
+                .iter()
+                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        })
         .ok_or_else(|| "el archivo no tiene una pista de audio".to_string())?;
     let track_id = track.id;
     let sample_rate = track

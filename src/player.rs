@@ -17,6 +17,8 @@ struct Inner {
     loop_range: Mutex<Option<(f64, f64)>>,
     /// Playback speed multiplier (1.0 = normal).
     rate: Mutex<f64>,
+    /// Output volume 0.0..=1.0.
+    volume: Mutex<f32>,
 }
 
 impl Inner {
@@ -54,6 +56,7 @@ impl Player {
             playing: AtomicBool::new(false),
             loop_range: Mutex::new(None),
             rate: Mutex::new(1.0),
+            volume: Mutex::new(1.0),
         });
 
         let stream = match format {
@@ -127,6 +130,14 @@ impl Player {
     pub fn speed(&self) -> f64 {
         *self.inner.rate.lock().unwrap()
     }
+
+    pub fn set_volume(&self, volume: f32) {
+        *self.inner.volume.lock().unwrap() = volume.clamp(0.0, 1.0);
+    }
+
+    pub fn volume(&self) -> f32 {
+        *self.inner.volume.lock().unwrap()
+    }
 }
 
 fn build_stream<T>(
@@ -147,6 +158,7 @@ where
                 let mut pos = inner.pos.lock().unwrap();
                 let lp = *inner.loop_range.lock().unwrap();
                 let rate_speed = *inner.rate.lock().unwrap();
+                let vol = *inner.volume.lock().unwrap();
                 let mut playing = inner.playing.load(Ordering::Relaxed);
                 let duration = inner.duration();
                 let rate = inner.src_rate as f64;
@@ -176,7 +188,7 @@ where
                             playing = false;
                             inner.playing.store(false, Ordering::Relaxed);
                         }
-                        value
+                        value * vol
                     } else {
                         0.0
                     };

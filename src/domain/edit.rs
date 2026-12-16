@@ -93,6 +93,80 @@ pub fn move_cue(cues: &mut [SrtCue], idx: usize, delta: isize) -> Result<(), Str
     Ok(())
 }
 
+/// Insert a new cue at `at_ms`: if the playhead is inside a cue, split it;
+/// otherwise insert a new 2-second cue at that time.
+pub fn add_cue_at(cues: &mut Vec<SrtCue>, at_ms: i64) -> Result<(), String> {
+    if let Some(idx) = cues
+        .iter()
+        .position(|c| at_ms > c.start_ms && at_ms < c.end_ms)
+    {
+        return split_cue(cues, idx, at_ms);
+    }
+    let cue = SrtCue::new(
+        (cues.len() + 1) as u32,
+        at_ms,
+        at_ms + 2000,
+        "Nuevo subtítulo",
+    );
+    let pos = cues
+        .iter()
+        .position(|c| c.start_ms > at_ms)
+        .unwrap_or(cues.len());
+    cues.insert(pos, cue);
+    renumber(cues);
+    Ok(())
+}
+
+/// Merge cue `idx` with the previous cue.
+pub fn merge_with_prev(cues: &mut Vec<SrtCue>, idx: usize) -> Result<(), String> {
+    if idx == 0 {
+        return Err("no hay subtítulo anterior para fusionar".to_string());
+    }
+    merge_with_next(cues, idx - 1)
+}
+
+/// Insert a copied cue at `at_ms` (keeping its duration), sorted by start time.
+pub fn paste_cue(cues: &mut Vec<SrtCue>, template: &SrtCue, at_ms: i64) -> Result<(), String> {
+    let duration = (template.end_ms - template.start_ms).max(1);
+    let mut cue = template.clone();
+    cue.start_ms = at_ms.max(0);
+    cue.end_ms = cue.start_ms + duration;
+    let pos = cues
+        .iter()
+        .position(|c| c.start_ms > cue.start_ms)
+        .unwrap_or(cues.len());
+    cues.insert(pos, cue);
+    renumber(cues);
+    Ok(())
+}
+
+/// Change a cue's timing, keeping a 50 ms gap from its neighbours and a
+/// positive duration. Returns the clamped (start, end).
+pub fn resize_cue(cues: &mut [SrtCue], idx: usize, start_ms: i64, end_ms: i64) -> (i64, i64) {
+    const GAP: i64 = 50;
+    if idx >= cues.len() {
+        return (start_ms, end_ms);
+    }
+    let prev_end = idx.checked_sub(1).map(|i| cues[i].end_ms);
+    let next_start = cues.get(idx + 1).map(|c| c.start_ms);
+
+    let mut start = start_ms.max(0);
+    if let Some(prev) = prev_end {
+        start = start.max(prev + GAP);
+    }
+    let mut end = end_ms.max(start + 1);
+    if let Some(next) = next_start {
+        end = end.min(next - GAP);
+    }
+    if end <= start {
+        // No room to move; keep the original timing.
+        return (cues[idx].start_ms, cues[idx].end_ms);
+    }
+    cues[idx].start_ms = start;
+    cues[idx].end_ms = end;
+    (start, end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,5 +238,57 @@ mod tests {
         move_cue(&mut cues, 1, -1).unwrap();
         assert_eq!(cues[0].text, "uno dos tres cuatro");
         assert!(move_cue(&mut cues, 1, 1).is_err());
+    }
+
+    #[test]
+    fn add_cue_splits_inside_or_inserts_in_gap() {
+        let mut cues = sample();
+        add_cue_at(&mut cues, 2500).unwrap();
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].text, "uno dos");
+        add_cue_at(&mut cues, 9000).unwrap();
+        assert_eq!(cues.len(), 4);
+        assert_eq!(cues.last().unwrap().start_ms, 9000);
+        assert_eq!(cues.last().unwrap().end_ms, 11000);
+        assert_eq!(
+            cues.iter().map(|c| c.index).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn merge_with_prev_joins_into_previous() {
+        let mut cues = sample();
+        merge_with_prev(&mut cues, 1).unwrap();
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "uno dos tres cuatro cinco seis");
+        assert!(merge_with_prev(&mut cues, 0).is_err());
+    }
+
+    #[test]
+    fn paste_cue_inserts_sorted_with_original_duration() {
+        let mut cues = sample();
+        let template = SrtCue::new(1, 0, 1500, "copiado");
+        paste_cue(&mut cues, &template, 300).unwrap();
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].text, "copiado");
+        assert_eq!(cues[0].start_ms, 300);
+        assert_eq!(cues[0].end_ms, 1800);
+        assert_eq!(
+            cues.iter().map(|c| c.index).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn resize_clamps_to_neighbours_and_keeps_positive_duration() {
+        let mut cues = sample();
+        let (s, e) = resize_cue(&mut cues, 1, 1500, 6800);
+        assert_eq!((cues[0].start_ms, cues[0].end_ms), (1000, 4000));
+        assert_eq!(s, 4050);
+        assert_eq!(e, 6800);
+        let (s, _e) = resize_cue(&mut cues, 0, 0, 99999);
+        assert_eq!(s, 0);
+        assert_eq!(cues[0].end_ms, 4000);
     }
 }

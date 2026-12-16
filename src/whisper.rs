@@ -73,6 +73,7 @@ pub fn transcribe_words(
     samples: &[f32],
     model: &Path,
     on_progress: Arc<dyn Fn(i32) + Send + Sync>,
+    initial_prompt: Option<&str>,
 ) -> Result<Vec<AlignedWord>, String> {
     let ctx = WhisperContext::new_with_params(model, WhisperContextParameters::default())
         .map_err(|e| format!("no se pudo cargar el modelo de Whisper: {e}"))?;
@@ -93,6 +94,9 @@ pub fn transcribe_words(
     params.set_print_timestamps(false);
     params.set_token_timestamps(true);
     params.set_suppress_blank(true);
+    if let Some(prompt) = initial_prompt {
+        params.set_initial_prompt(prompt);
+    }
     let cb = on_progress.clone();
     params.set_progress_callback_safe(move |p: i32| cb(p));
 

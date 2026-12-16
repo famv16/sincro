@@ -4,6 +4,74 @@ use serde_json::{Value, json};
 
 pub const DEFAULT_MODEL: &str = "gemini-2.5-flash";
 
+/// Models tried in order when the preferred one fails.
+pub const MODEL_CHAIN: &[&str] = &[
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
+];
+
+/// Ordered candidate models: the preferred one first, then the rest of the chain.
+pub fn candidate_models(preferred: &str) -> Vec<String> {
+    let preferred = preferred.trim();
+    let mut out = Vec::new();
+    if !preferred.is_empty() {
+        out.push(preferred.to_string());
+    }
+    for m in MODEL_CHAIN {
+        if !out.iter().any(|x| x == m) {
+            out.push((*m).to_string());
+        }
+    }
+    out
+}
+
+/// Try each candidate model until one returns a valid SRT.
+pub fn generate_srt_with_fallback(
+    api_key: &str,
+    preferred_model: &str,
+    lyrics: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    let mut last_err = String::new();
+    for model in candidate_models(preferred_model) {
+        match generate_srt(api_key, &model, lyrics, prompt) {
+            Ok(srt) => return Ok(srt),
+            Err(err) => last_err = format!("{model}: {err}"),
+        }
+    }
+    Err(last_err)
+}
+
+/// Quick check that the API key works for `model`.
+pub fn test_key(api_key: &str, model: &str) -> Result<String, String> {
+    if api_key.trim().is_empty() {
+        return Err("falta la API key".to_string());
+    }
+    let model = if model.trim().is_empty() {
+        DEFAULT_MODEL
+    } else {
+        model.trim()
+    };
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}");
+    let mut response = ureq::get(&url)
+        .header("x-goog-api-key", api_key.trim())
+        .call()
+        .map_err(http_error)?;
+    let value: Value = response
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("respuesta inválida de Gemini: {e}"))?;
+    let name = value
+        .get("displayName")
+        .and_then(|v| v.as_str())
+        .unwrap_or(model)
+        .to_string();
+    Ok(name)
+}
+
 /// Default instruction prompt; `{lyrics}` is replaced with the user text.
 pub const DEFAULT_PROMPT: &str = "Sos un asistente experto en subtítulos. Recibís la letra de una canción o el texto de un audio.\n\
 Generá el archivo SRT completo con bloques numerados, timestamps de inicio y fin en formato \
@@ -108,6 +176,15 @@ pub fn generate_srt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_models_prefers_requested_then_chain() {
+        let c = candidate_models("gemini-2.0-flash");
+        assert_eq!(c[0], "gemini-2.0-flash");
+        assert!(c.contains(&"gemini-2.5-flash".to_string()));
+        assert_eq!(c.iter().filter(|m| *m == "gemini-2.0-flash").count(), 1);
+        assert_eq!(candidate_models("")[0], "gemini-2.5-flash");
+    }
 
     #[test]
     fn prompt_replaces_lyrics_placeholder() {
