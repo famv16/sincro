@@ -24,18 +24,20 @@ use sincro::projects::{
 use sincro::settings::{Settings, load_settings, save_settings};
 use sincro::whisper::{DEFAULT_MODEL, ensure_model, transcribe_words};
 
-const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
-const ACCENT_HOVER: Color32 = Color32::from_rgb(129, 140, 248);
-const TEXT: Color32 = Color32::from_rgb(241, 245, 249);
+const ACCENT: Color32 = Color32::from_rgb(124, 108, 246);
+const ACCENT_HOVER: Color32 = Color32::from_rgb(147, 133, 255);
+const TEXT: Color32 = Color32::from_rgb(238, 241, 248);
 const MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 const DIM: Color32 = Color32::from_rgb(100, 116, 139);
-const WARN: Color32 = Color32::from_rgb(245, 158, 11);
-const OK: Color32 = Color32::from_rgb(52, 211, 153);
-const BAD: Color32 = Color32::from_rgb(248, 113, 113);
-const BORDER: Color32 = Color32::from_rgb(37, 42, 59);
-const WAVE_BASE: Color32 = Color32::from_rgb(59, 69, 89);
-const WAVE_PLAYED: Color32 = Color32::from_rgb(99, 102, 241);
-const PLAYHEAD: Color32 = Color32::from_rgb(248, 113, 113);
+const WARN: Color32 = Color32::from_rgb(251, 191, 36);
+const OK: Color32 = Color32::from_rgb(92, 242, 184);
+const BAD: Color32 = Color32::from_rgb(251, 113, 133);
+const BORDER: Color32 = Color32::from_rgb(43, 49, 68);
+const WAVE_BASE: Color32 = Color32::from_rgb(59, 74, 102);
+const WAVE_PLAYED: Color32 = Color32::from_rgb(139, 124, 246);
+const PLAYHEAD: Color32 = Color32::from_rgb(251, 113, 133);
+const SURFACE_RGB: (u8, u8, u8) = (16, 20, 32);
+const SURFACE2_RGB: (u8, u8, u8) = (22, 27, 42);
 
 fn glass(transparent: bool, r: u8, g: u8, b: u8, alpha: u8) -> Color32 {
     if transparent {
@@ -43,6 +45,26 @@ fn glass(transparent: bool, r: u8, g: u8, b: u8, alpha: u8) -> Color32 {
     } else {
         Color32::from_rgb(r, g, b)
     }
+}
+
+fn surface(transparent: bool) -> Color32 {
+    glass(
+        transparent,
+        SURFACE_RGB.0,
+        SURFACE_RGB.1,
+        SURFACE_RGB.2,
+        215,
+    )
+}
+
+fn surface2(transparent: bool) -> Color32 {
+    glass(
+        transparent,
+        SURFACE2_RGB.0,
+        SURFACE2_RGB.1,
+        SURFACE2_RGB.2,
+        220,
+    )
 }
 
 fn bold(size: f32) -> FontId {
@@ -105,38 +127,107 @@ fn setup_fonts(ctx: &egui::Context) {
 
 fn apply_theme(ctx: &egui::Context, transparent: bool) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = glass(transparent, 21, 24, 33, 224);
-    visuals.window_fill = glass(transparent, 19, 22, 31, 238);
-    visuals.extreme_bg_color = glass(transparent, 14, 16, 24, 220);
+    visuals.panel_fill = glass(transparent, 13, 17, 28, 226);
+    visuals.window_fill = glass(transparent, 14, 18, 30, 244);
+    visuals.extreme_bg_color = glass(transparent, 10, 13, 22, 230);
+    visuals.faint_bg_color = glass(transparent, 20, 25, 38, 200);
     visuals.override_text_color = Some(TEXT);
-    visuals.selection.bg_fill = ACCENT;
-    visuals.widgets.inactive.bg_fill = glass(transparent, 30, 34, 48, 200);
-    visuals.widgets.inactive.weak_bg_fill = glass(transparent, 30, 34, 48, 200);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(124, 108, 246, 90);
+    visuals.selection.stroke = Stroke::new(1.0, ACCENT_HOVER);
+    visuals.hyperlink_color = ACCENT_HOVER;
+
+    let r = CornerRadius::same(9);
+    visuals.widgets.inactive.bg_fill = glass(transparent, 23, 28, 43, 210);
+    visuals.widgets.inactive.weak_bg_fill = glass(transparent, 23, 28, 43, 210);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 46, 68);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 46, 68);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.inactive.corner_radius = r;
+    visuals.widgets.hovered.bg_fill = glass(transparent, 34, 41, 62, 230);
+    visuals.widgets.hovered.weak_bg_fill = glass(transparent, 34, 41, 62, 230);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_HOVER);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.hovered.corner_radius = r;
     visuals.widgets.active.bg_fill = ACCENT;
     visuals.widgets.active.weak_bg_fill = ACCENT;
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
-    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_HOVER);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.corner_radius = r;
+    visuals.widgets.open.bg_fill = glass(transparent, 30, 36, 55, 230);
+    visuals.widgets.open.weak_bg_fill = glass(transparent, 30, 36, 55, 230);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT_HOVER);
+    visuals.widgets.open.corner_radius = r;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    visuals.window_corner_radius = CornerRadius::same(14);
     visuals.window_stroke = Stroke::new(1.0, BORDER);
+    visuals.window_shadow = egui::Shadow {
+        offset: [0, 14],
+        blur: 40,
+        spread: 0,
+        color: Color32::from_black_alpha(120),
+    };
+    visuals.popup_shadow = visuals.window_shadow;
+    visuals.menu_corner_radius = CornerRadius::same(10);
+
     ctx.set_visuals(visuals);
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.interact_size.y = 26.0;
+    });
 }
 
 fn card_frame(transparent: bool) -> egui::Frame {
     egui::Frame::new()
-        .fill(glass(transparent, 21, 24, 33, 192))
+        .fill(glass(
+            transparent,
+            SURFACE_RGB.0,
+            SURFACE_RGB.1,
+            SURFACE_RGB.2,
+            200,
+        ))
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(egui::Margin::same(14))
         .shadow(egui::Shadow {
-            offset: [0, 6],
-            blur: 18,
+            offset: [0, 10],
+            blur: 28,
             spread: 0,
-            color: Color32::from_black_alpha(70),
+            color: Color32::from_black_alpha(80),
         })
+}
+
+fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
+    let font = FontId::new(10.0, FontFamily::Name("bold".into()));
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), fg);
+    let size = egui::vec2(galley.size().x + 18.0, galley.size().y + 6.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(255), bg);
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, text, font, fg);
+}
+
+fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).font(bold(12.5)).color(Color32::WHITE))
+            .fill(ACCENT)
+            .stroke(Stroke::new(1.0, ACCENT_HOVER))
+            .corner_radius(CornerRadius::same(9)),
+    )
+}
+
+fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.5).color(TEXT))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(9)),
+    )
+}
+
+fn section_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(9.5).color(DIM).strong());
 }
 
 fn draw_logo(ui: &mut egui::Ui, size: f32) {
@@ -1524,7 +1615,7 @@ impl eframe::App for App {
         egui::Panel::top("titlebar")
             .frame(
                 egui::Frame::new()
-                    .fill(glass(transparent, 21, 24, 33, 226))
+                    .fill(surface(transparent))
                     .inner_margin(egui::Margin::symmetric(12, 7))
                     .stroke(Stroke::new(1.0, BORDER)),
             )
@@ -1532,9 +1623,18 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     draw_logo(ui, 22.0);
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Sincro").font(bold(15.0)).color(TEXT));
-                    ui.label(RichText::new("v0.1").size(10.0).color(DIM));
-                    ui.add_space(10.0);
+                    ui.label(RichText::new("Sincro").font(bold(15.5)).color(TEXT));
+                    pill(ui, "v0.1", MUTED, glass(transparent, 24, 29, 45, 210));
+                    ui.add_space(6.0);
+                    if let Some(proj) = &self.project {
+                        pill(
+                            ui,
+                            &proj.name,
+                            Color32::from_rgb(199, 210, 254),
+                            Color32::from_rgba_unmultiplied(124, 108, 246, 44),
+                        );
+                    }
+                    ui.add_space(6.0);
 
                     let avail = (ui.available_width() - 100.0).max(0.0);
                     let (_, drag) =
@@ -1564,7 +1664,7 @@ impl eframe::App for App {
         egui::Panel::top("toolbar")
             .frame(
                 egui::Frame::new()
-                    .fill(glass(transparent, 17, 20, 28, 218))
+                    .fill(glass(transparent, 13, 17, 28, 222))
                     .inner_margin(egui::Margin::symmetric(14, 8))
                     .stroke(Stroke::new(1.0, BORDER)),
             )
@@ -1576,12 +1676,12 @@ impl eframe::App for App {
                             RichText::new(name)
                                 .size(12.0)
                                 .color(MUTED)
-                                .background_color(Color32::from_rgb(30, 34, 48)),
+                                .background_color(surface2(transparent)),
                         );
                         ui.add_space(6.0);
                     }
 
-                    ui.menu_button(RichText::new("Abrir ▾").strong(), |ui| {
+                    ui.menu_button(RichText::new("Abrir").strong().color(Color32::WHITE), |ui| {
                         if ui.button("Subtítulos (.srt)").clicked() {
                             ui.close();
                             if let Some(path) = rfd::FileDialog::new()
@@ -1613,13 +1713,8 @@ impl eframe::App for App {
                     ui.add_enabled_ui(
                         self.srt.is_some() && self.audio.is_some() && !self.running(),
                         |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Alinear con Whisper").strong(),
-                                    )
-                                    .fill(Color32::from_rgb(30, 90, 70)),
-                                )
+                            if primary_button(ui, "Alinear con Whisper")
+                                .on_hover_text("Transcribe el audio con Whisper y reajusta los tiempos del SRT")
                                 .clicked()
                             {
                                 self.start_alignment();
@@ -1697,7 +1792,7 @@ impl eframe::App for App {
         egui::Panel::bottom("status")
             .frame(
                 egui::Frame::new()
-                    .fill(glass(transparent, 17, 20, 28, 218))
+                    .fill(glass(transparent, 13, 17, 28, 222))
                     .inner_margin(egui::Margin::symmetric(14, 6))
                     .stroke(Stroke::new(1.0, BORDER)),
             )
@@ -1718,6 +1813,13 @@ impl eframe::App for App {
                     });
                 }
                 ui.horizontal(|ui| {
+                    ui.label(RichText::new("●").size(8.0).color(if self.running() {
+                        WARN
+                    } else if self.srt.is_some() {
+                        OK
+                    } else {
+                        DIM
+                    }));
                     ui.label(RichText::new(&self.status).size(12.0).color(MUTED));
                     if let Some(audio) = &self.audio {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1747,23 +1849,18 @@ impl eframe::App for App {
                 .exact_size(280.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(glass(transparent, 16, 19, 27, 214))
+                        .fill(glass(transparent, 12, 16, 26, 214))
                         .inner_margin(egui::Margin::symmetric(14, 14)),
                 )
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("SUBTÍTULO SELECCIONADO")
-                            .size(10.0)
-                            .color(DIM)
-                            .strong(),
-                    );
+                    section_label(ui, "INSPECTOR · SUBTÍTULO SELECCIONADO");
                     ui.add_space(6.0);
                     if let Some(i) = self.selected
                         && let Some(srt) = &self.srt
                         && let Some(cue) = srt.cues.get(i)
                     {
                         egui::Frame::new()
-                            .fill(glass(transparent, 21, 24, 33, 204))
+                            .fill(surface(transparent))
                             .stroke(Stroke::new(1.0, BORDER))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(egui::Margin::symmetric(12, 10))
@@ -1878,7 +1975,7 @@ impl eframe::App for App {
                     }
 
                     ui.add_space(14.0);
-                    ui.label(RichText::new("RESUMEN").size(10.0).color(DIM).strong());
+                    section_label(ui, "RESUMEN DE ALINEACIÓN");
                     ui.add_space(6.0);
                     if let Some(stats) = &self.stats {
                         ui.horizontal(|ui| {
@@ -1923,7 +2020,7 @@ impl eframe::App for App {
                     }
 
                     ui.add_space(14.0);
-                    ui.label(RichText::new("ATAJOS").size(10.0).color(DIM).strong());
+                    section_label(ui, "ATAJOS");
                     ui.add_space(4.0);
                     for (k, v) in [
                         ("Reproducir / pausar", "Espacio"),
@@ -1974,7 +2071,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(glass(transparent, 12, 14, 20, 196))
+                    .fill(glass(transparent, 7, 10, 20, 190))
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(ui, |ui| {
@@ -1983,11 +2080,18 @@ impl eframe::App for App {
                     let mut open_manager = false;
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
-                            ui.add_space(40.0);
-                            draw_logo(ui, 52.0);
-                            ui.add_space(10.0);
-                            ui.label(RichText::new("Sincro").font(bold(40.0)).color(TEXT));
+                            ui.add_space(34.0);
+                            draw_logo(ui, 58.0);
+                            ui.add_space(12.0);
+                            pill(
+                                ui,
+                                "ESCRITORIO NATIVO · SIN NAVEGADOR",
+                                Color32::from_rgb(199, 210, 254),
+                                Color32::from_rgba_unmultiplied(124, 108, 246, 40),
+                            );
                             ui.add_space(6.0);
+                            ui.label(RichText::new("Sincro").font(bold(42.0)).color(TEXT));
+                            ui.add_space(4.0);
                             ui.label(
                                 RichText::new("Alineá tus subtítulos con el audio o video. Nativo, rápido, sin navegador.")
                                     .size(14.0)
@@ -2143,13 +2247,15 @@ impl eframe::App for App {
                 card_frame(transparent).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let badge = if self.stats.is_some() { "ALINEADO" } else { "SRT CARGADO" };
-                        ui.label(
-                            RichText::new(badge)
-                                .size(10.0)
-                                .strong()
-                                .color(Color32::from_rgb(165, 180, 253))
-                                .background_color(Color32::from_rgba_unmultiplied(99, 102, 241, 36)),
-                        );
+                        let (bfg, bbg) = if self.stats.is_some() {
+                            (OK, Color32::from_rgba_unmultiplied(92, 242, 184, 28))
+                        } else {
+                            (
+                                Color32::from_rgb(199, 210, 254),
+                                Color32::from_rgba_unmultiplied(124, 108, 246, 44),
+                            )
+                        };
+                        pill(ui, badge, bfg, bbg);
                         let dur = self.duration;
                         ui.label(
                             RichText::new(format!(
@@ -2163,16 +2269,16 @@ impl eframe::App for App {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_enabled_ui(self.audio.is_some(), |ui| {
-                                if ui.button("Ajustar").on_hover_text("Ver todo el audio").clicked() {
+                                if ghost_button(ui, "Ajustar").on_hover_text("Ver todo el audio").clicked() {
                                     self.zoom = 1.0;
                                 }
-                                if ui.button("＋").on_hover_text("Acercar la línea de tiempo").clicked() {
+                                if ghost_button(ui, "＋").on_hover_text("Acercar la línea de tiempo").clicked() {
                                     self.zoom = (self.zoom * 1.5).clamp(1.0, 16.0);
                                 }
                                 ui.label(
-                                    RichText::new(format!("{:.1}×", self.zoom)).size(11.0).color(MUTED),
+                                    RichText::new(format!("{:.1}×", self.zoom)).size(11.5).monospace().color(MUTED),
                                 );
-                                if ui.button("−").on_hover_text("Alejar la línea de tiempo").clicked() {
+                                if ghost_button(ui, "−").on_hover_text("Alejar la línea de tiempo").clicked() {
                                     self.zoom = (self.zoom / 1.5).clamp(1.0, 16.0);
                                 }
                             });
@@ -2186,7 +2292,7 @@ impl eframe::App for App {
                         ui.painter().rect_filled(
                             rect,
                             CornerRadius::same(8),
-                            Color32::from_rgb(17, 20, 28),
+                            glass(transparent, 10, 13, 22, 180),
                         );
                         ui.painter().text(
                             rect.center(),
@@ -2244,25 +2350,20 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         let has_audio = self.player.is_some();
                         ui.add_enabled_ui(has_audio, |ui| {
-                            if ui.button("« 2 s").clicked() {
+                            if ghost_button(ui, "« 2 s").clicked() {
                                 self.seek(self.playhead() - 2.0);
                             }
                             let label = if self.is_playing() { "⏸ Pausar" } else { "▶ Reproducir" };
-                            if ui
-                                .add(egui::Button::new(RichText::new(label).strong()).fill(ACCENT))
-                                .on_hover_text("Espacio")
-                                .clicked()
-                            {
+                            if primary_button(ui, label).on_hover_text("Espacio").clicked() {
                                 self.toggle_play();
                             }
-                            if ui.button("2 s »").clicked() {
+                            if ghost_button(ui, "2 s »").clicked() {
                                 self.seek(self.playhead() + 2.0);
                             }
                         });
                         ui.add_enabled_ui(has_audio, |ui| {
                             let loop_text = if self.loop_enabled { "⟲ Loop ON" } else { "⟲ Loop" };
-                            if ui
-                                .button(loop_text)
+                            if ghost_button(ui, loop_text)
                                 .on_hover_text("Repite el subtítulo seleccionado (L)")
                                 .clicked()
                             {
@@ -2271,8 +2372,7 @@ impl eframe::App for App {
                             }
                             let speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
                             let speed_label = format!("Vel. {:.2}×", self.speed);
-                            if ui
-                                .button(speed_label)
+                            if ghost_button(ui, &speed_label)
                                 .on_hover_text("Velocidad de reproducción")
                                 .clicked()
                             {
@@ -2346,7 +2446,7 @@ impl eframe::App for App {
                 // ---- warnings ----
                 if !self.warnings.is_empty() {
                     egui::Frame::new()
-                        .fill(glass(transparent, 40, 32, 12, 215))
+                        .fill(glass(transparent, 62, 48, 15, 220))
                         .stroke(Stroke::new(1.0, WARN))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(12, 8))
@@ -2399,14 +2499,14 @@ impl eframe::App for App {
                         let active = play_s >= cue.start_ms as f64 / 1000.0
                             && play_s <= cue.end_ms as f64 / 1000.0;
                         let fill = if is_selected {
-                            glass(transparent, 27, 31, 51, 225)
+                            glass(transparent, 30, 36, 58, 225)
                         } else {
-                            glass(transparent, 21, 24, 33, 200)
+                            surface(transparent)
                         };
                         let stroke = if is_selected {
                             Stroke::new(1.0, ACCENT)
                         } else if active {
-                            Stroke::new(1.0, Color32::from_rgb(99, 102, 241))
+                            Stroke::new(1.0, ACCENT)
                         } else {
                             Stroke::new(1.0, BORDER)
                         };
@@ -2414,21 +2514,18 @@ impl eframe::App for App {
                         let frame_resp = egui::Frame::new()
                             .fill(fill)
                             .stroke(stroke)
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(14, 8))
+                            .corner_radius(CornerRadius::same(11))
+                            .inner_margin(egui::Margin::symmetric(14, 9))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_top(|ui| {
                                     ui.vertical(|ui| {
-                                        ui.set_width(190.0);
+                                        ui.set_width(180.0);
                                         ui.label(
-                                            RichText::new(format!(
-                                                "#{:03}  ·  {} ms",
-                                                cue.index,
-                                                cue.duration_ms()
-                                            ))
-                                            .size(11.0)
-                                            .color(DIM),
+                                            RichText::new(format!("#{:03}", cue.index))
+                                                .size(10.5)
+                                                .color(DIM)
+                                                .strong(),
                                         );
                                         ui.label(
                                             RichText::new(format!(
@@ -2440,14 +2537,42 @@ impl eframe::App for App {
                                             .monospace()
                                             .color(TEXT),
                                         );
+                                        ui.label(
+                                            RichText::new(format!("{} ms", cue.duration_ms()))
+                                                .size(10.0)
+                                                .monospace()
+                                                .color(DIM),
+                                        );
                                     });
-                                    ui.add_space(12.0);
+                                    ui.add_space(10.0);
+                                    let text_w = (ui.available_width() - 92.0).max(120.0);
                                     ui.add(
                                         egui::TextEdit::multiline(&mut cue.text)
-                                            .desired_width(f32::INFINITY)
+                                            .desired_width(text_w)
                                             .desired_rows(2)
+                                            .frame(
+                                                egui::Frame::new()
+                                                    .fill(glass(transparent, 10, 13, 22, 110))
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .inner_margin(egui::Margin::symmetric(9, 6)),
+                                            )
                                             .text_color(TEXT),
                                     );
+                                    ui.add_space(8.0);
+                                    ui.vertical(|ui| {
+                                        if cue.end_ms <= cue.start_ms {
+                                            pill(ui, "inválido", BAD, Color32::from_rgba_unmultiplied(251, 113, 133, 30));
+                                        } else if let Some(c) = cue.confidence {
+                                            let pct = format!("{:.0} %", c * 100.0);
+                                            if c < 0.5 {
+                                                pill(ui, &pct, WARN, Color32::from_rgba_unmultiplied(251, 191, 36, 26));
+                                            } else {
+                                                pill(ui, &pct, OK, Color32::from_rgba_unmultiplied(92, 242, 184, 24));
+                                            }
+                                        } else {
+                                            pill(ui, "—", DIM, glass(transparent, 24, 29, 45, 160));
+                                        }
+                                    });
                                 });
                             });
                         let resp = frame_resp.response.interact(Sense::click());
@@ -2790,14 +2915,13 @@ impl eframe::App for App {
 
 fn stat_box(ui: &mut egui::Ui, transparent: bool, value: &str, label: &str, color: Color32) {
     egui::Frame::new()
-        .fill(glass(transparent, 21, 24, 33, 200))
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(10, 8))
+        .fill(surface2(transparent))
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(egui::Margin::symmetric(11, 9))
         .show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.set_width(104.0);
-                ui.label(RichText::new(value).font(bold(17.0)).color(color));
+                ui.label(RichText::new(value).font(bold(19.0)).color(color));
                 ui.label(RichText::new(label).size(10.0).color(DIM));
             });
         });
