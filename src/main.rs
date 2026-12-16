@@ -210,6 +210,53 @@ fn window_resize_grips(ui: &mut egui::Ui) {
     }
 }
 
+fn sidebar_fill(transparent: bool, light: bool) -> Color32 {
+    let (sr, sg, sb) = surface_rgb();
+    if light {
+        // Un gris un poco más oscuro que el papel blanco del tema claro.
+        glass(
+            transparent,
+            sr.saturating_sub(16),
+            sg.saturating_sub(13),
+            sb.saturating_sub(8),
+            235,
+        )
+    } else {
+        // En temas oscuros el panel queda claramente más oscuro que la página.
+        glass(
+            transparent,
+            sr.saturating_sub(9),
+            sg.saturating_sub(7),
+            sb.saturating_sub(10),
+            235,
+        )
+    }
+}
+
+fn side_action(ui: &mut egui::Ui, label: &str, transparent: bool) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
+    let p = ui.painter_at(rect);
+    if resp.hovered() {
+        p.rect_filled(
+            rect,
+            CornerRadius::same(9),
+            glass(transparent, 255, 255, 255, 14),
+        );
+    }
+    p.text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.0),
+        if resp.hovered() { accent_hover() } else { accent() },
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
 fn side_option(
     ui: &mut egui::Ui,
     label: &str,
@@ -2187,7 +2234,7 @@ impl App {
             .exact_size(220.0)
             .frame(
                 egui::Frame::new()
-                    .fill(glass(transparent, 9, 13, 24, 150))
+                    .fill(sidebar_fill(transparent, self.settings.theme == "light"))
                     .stroke(Stroke::new(1.0, border()))
                     .inner_margin(egui::Margin::symmetric(14, 22)),
             )
@@ -2240,14 +2287,8 @@ impl App {
                     || self.proj_date != ProjDateFilter::Any
                     || !self.proj_search.trim().is_empty();
                 if filtered {
-                    ui.add_space(18.0);
-                    let reset = ui.add(
-                        egui::Button::new(
-                            RichText::new("Limpiar filtros").size(12.0).color(accent()),
-                        )
-                        .frame(false),
-                    );
-                    if reset.clicked() {
+                    ui.add_space(16.0);
+                    if side_action(ui, "Limpiar filtros", transparent) {
                         self.proj_search.clear();
                         self.proj_status = ProjStatusFilter::All;
                         self.proj_date = ProjDateFilter::Any;
@@ -2343,22 +2384,30 @@ impl App {
                         if !self.proj_search.is_empty() {
                             let clear_rect = egui::Rect::from_center_size(
                                 egui::pos2(srect.right() - 20.0, cy),
-                                egui::vec2(20.0, 20.0),
+                                egui::vec2(22.0, 22.0),
                             );
-                            let mut clear_ui = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(clear_rect)
-                                    .layout(egui::Layout::centered_and_justified(
-                                        egui::Direction::LeftToRight,
-                                    )),
+                            let clear_id = egui::Id::unique("projects_search_clear");
+                            let clear = ui.interact(clear_rect, clear_id, Sense::click());
+                            if clear.hovered() {
+                                sp.circle_filled(
+                                    clear_rect.center(),
+                                    10.0,
+                                    glass(transparent, 255, 255, 255, 22),
+                                );
+                            }
+                            let cc = clear_rect.center();
+                            let half = 4.2;
+                            let cross_color = if clear.hovered() { text() } else { muted() };
+                            let cross_stroke = Stroke::new(1.5, cross_color);
+                            sp.line_segment(
+                                [egui::pos2(cc.x - half, cc.y - half), egui::pos2(cc.x + half, cc.y + half)],
+                                cross_stroke,
                             );
-                            let clear = clear_ui.add(
-                                egui::Button::new(
-                                    RichText::new("✕").size(11.0).color(muted()),
-                                )
-                                .frame(false),
+                            sp.line_segment(
+                                [egui::pos2(cc.x + half, cc.y - half), egui::pos2(cc.x - half, cc.y + half)],
+                                cross_stroke,
                             );
-                            if clear.on_hover_text("Limpiar búsqueda").clicked() {
+                            if clear.clicked() {
                                 self.proj_search.clear();
                             }
                         }
