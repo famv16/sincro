@@ -327,76 +327,16 @@ fn draw_accent_card(painter: &egui::Painter, rect: egui::Rect, hovered: bool) {
         Color32::from_rgb(150, 137, 255)
     };
     let bottom = accent();
-    painter.rect_filled(rect, CornerRadius::same(20), bottom);
-    let inner = rect.shrink2(egui::vec2(14.0, 0.0));
-    let n = 14usize;
-    for i in 0..n {
-        let t0 = i as f32 / n as f32;
-        let t1 = (i + 1) as f32 / n as f32;
-        let c = lerp_color(top, bottom, t0);
-        let r = egui::Rect::from_min_max(
-            egui::pos2(inner.left(), rect.top() + rect.height() * t0),
-            egui::pos2(inner.right(), rect.top() + rect.height() * t1 + 0.5),
-        );
-        painter.rect_filled(r, 0.0, c);
-    }
+    // Tarjeta sólida con esquinas redondeadas y un leve degradado vertical
+    // pintado como dos mitades redondeadas para respetar el radio.
+    painter.rect_filled(rect, CornerRadius::same(16), bottom);
+    let upper = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.max.x, rect.min.y + rect.height() * 0.55),
+    );
+    painter.rect_filled(upper, CornerRadius::same(16), lerp_color(top, bottom, 0.55));
 }
 
-fn draw_wave_thumb(painter: &egui::Painter, rect: egui::Rect, has_audio: bool, seed_str: &str) {
-    let (top, bottom) = if has_audio {
-        (
-            Color32::from_rgb(28, 92, 84),
-            Color32::from_rgb(13, 36, 42),
-        )
-    } else {
-        (
-            Color32::from_rgb(62, 58, 138),
-            Color32::from_rgb(27, 27, 60),
-        )
-    };
-    painter.rect_filled(rect, CornerRadius::same(14), bottom);
-    let inner = rect.shrink2(egui::vec2(16.0, 0.0));
-    let n = 16usize;
-    for i in 0..n {
-        let t0 = i as f32 / n as f32;
-        let t1 = (i + 1) as f32 / n as f32;
-        let c = lerp_color(top, bottom, t0);
-        let r = egui::Rect::from_min_max(
-            egui::pos2(inner.left(), rect.top() + rect.height() * t0),
-            egui::pos2(inner.right(), rect.top() + rect.height() * t1 + 0.5),
-        );
-        painter.rect_filled(r, 0.0, c);
-    }
-    let seed = seed_str
-        .bytes()
-        .fold(7u32, |a, b| a.wrapping_mul(131).wrapping_add(b as u32));
-    let bars = if has_audio { 26 } else { 18 };
-    let bar_w = 3.0;
-    let gap = 4.0;
-    let total = bars as f32 * (bar_w + gap) - gap;
-    let x0 = rect.center().x - total / 2.0;
-    let col = if has_audio {
-        Color32::from_rgb(92, 242, 184)
-    } else {
-        Color32::from_rgb(167, 155, 255)
-    };
-    for i in 0..bars {
-        let mut s = seed ^ (i as u32).wrapping_mul(2654435761);
-        s ^= s >> 13;
-        s = s.wrapping_mul(1274126177);
-        s ^= s >> 16;
-        let f = (s % 1000) as f32 / 1000.0;
-        let pos = i as f32 / (bars - 1) as f32;
-        let env = (1.0 - (pos - 0.5).abs() * 1.4).max(0.0);
-        let h = (6.0 + f * 28.0 * env).max(4.0);
-        let x = x0 + i as f32 * (bar_w + gap);
-        let r = egui::Rect::from_center_size(
-            egui::pos2(x + bar_w * 0.5, rect.center().y),
-            egui::vec2(bar_w, h),
-        );
-        painter.rect_filled(r, 1.5, col);
-    }
-}
 
 fn glass_slider_row(
     ui: &mut egui::Ui,
@@ -1162,6 +1102,8 @@ enum ProjAction {
     StartRename(String, String),
     RenameDone(Project),
     CancelRename,
+    OpenMenu(String),
+    CancelMenu,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1196,6 +1138,7 @@ struct App {
     redo: Vec<Vec<SrtCue>>,
     settings: Settings,
     applied_transparent: bool,
+    win_blur_applied: bool,
     own_backdrop: bool,
     view: View,
     show_gemini: bool,
@@ -1212,6 +1155,7 @@ struct App {
     rename_target: Option<String>,
     rename_buffer: String,
     confirm_delete: Option<String>,
+    card_menu: Option<String>,
     clipboard_cue: Option<SrtCue>,
     video: Option<PathBuf>,
     video_frames: Vec<(f64, PathBuf)>,
@@ -1256,6 +1200,7 @@ impl Default for App {
             undo: Vec::new(),
             redo: Vec::new(),
             applied_transparent: !settings.transparent_window,
+            win_blur_applied: false,
             own_backdrop: false,
             settings,
             view: View::Projects,
@@ -1276,6 +1221,7 @@ impl Default for App {
             rename_target: None,
             rename_buffer: String::new(),
             confirm_delete: None,
+            card_menu: None,
             clipboard_cue: None,
             video: None,
             video_frames: Vec::new(),
@@ -2154,166 +2100,212 @@ impl App {
                 ui.add_space(8.0);
             }
             let avail_w = ui.available_width();
-            let cols: usize = if avail_w >= 900.0 {
+            let cols: usize = if avail_w >= 760.0 {
                 4
-            } else if avail_w >= 660.0 {
+            } else if avail_w >= 560.0 {
                 3
-            } else if avail_w >= 430.0 {
+            } else if avail_w >= 360.0 {
                 2
             } else {
                 1
             };
-            let gap = 16.0;
-            let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(180.0);
-            let card_h = 190.0;
+            let gap = 14.0;
+            let card_w = ((avail_w - gap * (cols as f32 - 1.0) - 1.5) / cols as f32)
+                .floor()
+                .max(150.0);
+            let card_h = 74.0;
             ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
-            ui.horizontal_wrapped(|ui| {
-                // ---- tarjeta «Nuevo proyecto» ----
-                let (nrect, nresp) =
-                    ui.allocate_exact_size(egui::vec2(card_w, card_h), Sense::click());
-                let np = ui.painter_at(nrect);
-                draw_accent_card(&np, nrect, nresp.hovered());
-                np.text(
-                    egui::pos2(nrect.center().x, nrect.center().y - 16.0),
-                    Align2::CENTER_CENTER,
-                    "＋",
-                    FontId::proportional(30.0),
-                    Color32::WHITE,
-                );
-                np.text(
-                    egui::pos2(nrect.center().x, nrect.center().y + 22.0),
-                    Align2::CENTER_CENTER,
-                    "Nuevo proyecto",
-                    bold(14.0),
-                    Color32::WHITE,
-                );
-                if nresp.clicked() {
-                    open_new = true;
-                }
 
-                // ---- tarjetas de proyectos ----
-                for p in &filtered {
-                    let active = self.project.as_ref().is_some_and(|c| c.id == p.id);
-                    let has_audio = p.audio.is_some() || p.video.is_some();
-                    let mut card_action: Option<ProjAction> = None;
-                    let card_inner = ui.allocate_ui_with_layout(
-                        egui::vec2(card_w, card_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            egui::Frame::new()
-                                .fill(glass(transparent, 20, 25, 42, 235))
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if active {
-                                        accent()
-                                    } else {
-                                        border()
+            let total = filtered.len() + 1;
+            let mut idx = 0usize;
+            while idx < total {
+                ui.horizontal(|ui| {
+                    for _ in 0..cols {
+                        if idx >= total {
+                            break;
+                        }
+                        if idx == 0 {
+                            // ---- tarjeta «Nuevo proyecto» ----
+                            let (nrect, nresp) =
+                                ui.allocate_exact_size(egui::vec2(card_w, card_h), Sense::click());
+                            let np = ui.painter_at(nrect);
+                            draw_accent_card(&np, nrect, nresp.hovered());
+                            np.text(
+                                egui::pos2(nrect.center().x, nrect.center().y - 11.0),
+                                Align2::CENTER_CENTER,
+                                "＋",
+                                FontId::proportional(24.0),
+                                Color32::WHITE,
+                            );
+                            np.text(
+                                egui::pos2(nrect.center().x, nrect.center().y + 16.0),
+                                Align2::CENTER_CENTER,
+                                "Nuevo proyecto",
+                                bold(13.0),
+                                Color32::WHITE,
+                            );
+                            if nresp.clicked() {
+                                open_new = true;
+                            }
+                        } else {
+                            let p = &filtered[idx - 1];
+                            let active = self.project.as_ref().is_some_and(|c| c.id == p.id);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(egui::vec2(card_w, card_h), Sense::click());
+                            ui.painter().rect(
+                                rect,
+                                CornerRadius::same(16),
+                                glass(transparent, 20, 25, 42, 235),
+                                Stroke::new(
+                                    if active || resp.hovered() { 1.2 } else { 1.0 },
+                                    if active { accent() } else { border() },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            let mut card_action: Option<ProjAction> = None;
+                            let mut inner_click = false;
+                            let in_confirm =
+                                self.confirm_delete.as_deref() == Some(p.id.as_str());
+                            let in_rename = self.rename_target.as_deref() == Some(p.id.as_str());
+                            let menu_open = self.card_menu.as_deref() == Some(p.id.as_str());
+                            let inner = rect.shrink2(egui::vec2(14.0, 8.0));
+                            let mut card_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(inner)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            card_ui.spacing_mut().item_spacing = egui::vec2(4.0, 6.0);
+                            card_ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&p.name).font(bold(13.5)).color(text()),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let more = ui.add(
+                                            egui::Button::new(
+                                                RichText::new("⋯").size(14.0).color(muted()),
+                                            )
+                                            .frame(false)
+                                            .min_size(egui::vec2(20.0, 18.0)),
+                                        );
+                                        if more.on_hover_text("Opciones").clicked() {
+                                            inner_click = true;
+                                            card_action = Some(if menu_open {
+                                                ProjAction::CancelMenu
+                                            } else {
+                                                ProjAction::OpenMenu(p.id.clone())
+                                            });
+                                        }
                                     },
-                                ))
-                                .corner_radius(CornerRadius::same(20))
-                                .inner_margin(egui::Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.set_width(card_w - 20.0);
-                                    ui.set_min_height(card_h - 20.0);
-                                    let (thumb, _) = ui.allocate_exact_size(
-                                        egui::vec2(card_w - 20.0, 98.0),
+                                );
+                            });
+                            if in_confirm {
+                                card_ui.horizontal(|ui| {
+                                    ui.label(RichText::new("¿Borrar?").size(11.0).color(WARN));
+                                    if ui.button("Sí").clicked() {
+                                        inner_click = true;
+                                        card_action = Some(ProjAction::Delete(p.id.clone()));
+                                    }
+                                    if ui.button("No").clicked() {
+                                        inner_click = true;
+                                        card_action = Some(ProjAction::CancelDelete);
+                                    }
+                                });
+                            } else if in_rename {
+                                card_ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.rename_buffer)
+                                            .desired_width((card_w - 120.0).max(60.0)),
+                                    );
+                                    if ui.button("Guardar").clicked() {
+                                        inner_click = true;
+                                        card_action = Some(ProjAction::RenameDone(p.clone()));
+                                    }
+                                    if ui.button("X").clicked() {
+                                        inner_click = true;
+                                        card_action = Some(ProjAction::CancelRename);
+                                    }
+                                });
+                            } else if menu_open {
+                                card_ui.horizontal(|ui| {
+                                    if ui.button("Renombrar").clicked() {
+                                        inner_click = true;
+                                        card_action = Some(ProjAction::StartRename(
+                                            p.id.clone(),
+                                            p.name.clone(),
+                                        ));
+                                    }
+                                    if ui.button("Borrar").clicked() {
+                                        inner_click = true;
+                                        card_action = Some(ProjAction::AskDelete(p.id.clone()));
+                                    }
+                                });
+                            } else {
+                                card_ui.horizontal(|ui| {
+                                    let col = if p.aligned { OK } else { WARN };
+                                    let (drect, _) = ui.allocate_exact_size(
+                                        egui::vec2(8.0, 8.0),
                                         Sense::hover(),
                                     );
-                                    draw_wave_thumb(&ui.painter_at(thumb), thumb, has_audio, &p.id);
-                                    ui.add_space(8.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&p.name).font(bold(14.5)).color(text()),
-                                        )
-                                        .truncate(),
+                                    ui.painter().circle_filled(drect.center(), 3.0, col);
+                                    ui.label(
+                                        RichText::new(if p.aligned {
+                                            "Alineado"
+                                        } else {
+                                            "Sin alinear"
+                                        })
+                                        .size(11.0)
+                                        .color(muted()),
                                     );
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        let col = if p.aligned { OK } else { WARN };
-                                        let (drect, _) = ui.allocate_exact_size(
-                                            egui::vec2(8.0, 8.0),
-                                            Sense::hover(),
-                                        );
-                                        ui.painter().circle_filled(drect.center(), 3.5, col);
-                                        ui.label(
-                                            RichText::new(if p.aligned {
-                                                "Alineado"
-                                            } else {
-                                                "Sin alinear"
-                                            })
-                                            .size(11.0)
-                                            .color(muted()),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(format_relative(p.modified))
-                                                        .size(10.5)
-                                                        .color(dim()),
-                                                );
-                                            },
-                                        );
-                                    });
-                                    if self.confirm_delete.as_deref() == Some(p.id.as_str()) {
-                                        ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
                                             ui.label(
-                                                RichText::new("¿Borrar?").size(11.0).color(WARN),
+                                                RichText::new(format_relative(p.modified))
+                                                    .size(10.5)
+                                                    .color(dim()),
                                             );
-                                            if ui.button("Sí").clicked() {
-                                                card_action =
-                                                    Some(ProjAction::Delete(p.id.clone()));
-                                            }
-                                            if ui.button("No").clicked() {
-                                                card_action = Some(ProjAction::CancelDelete);
-                                            }
-                                        });
-                                    }
-                                    if self.rename_target.as_deref() == Some(p.id.as_str()) {
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.rename_buffer,
-                                                )
-                                                .desired_width(100.0),
-                                            );
-                                            if ui.button("Guardar").clicked() {
-                                                card_action =
-                                                    Some(ProjAction::RenameDone(p.clone()));
-                                            }
-                                            if ui.button("X").clicked() {
-                                                card_action = Some(ProjAction::CancelRename);
-                                            }
-                                        });
-                                    }
-                                })
-                        },
-                    );
-                    let resp = card_inner.response.interact(Sense::click());
-                    if resp.clicked() {
-                        card_action = Some(ProjAction::Open(p.clone()));
+                                        },
+                                    );
+                                });
+                            }
+                            if resp.clicked()
+                                && !inner_click
+                                && !in_confirm
+                                && !in_rename
+                                && !menu_open
+                            {
+                                card_action = Some(ProjAction::Open(p.clone()));
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Abrir").clicked() {
+                                    card_action = Some(ProjAction::Open(p.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Renombrar").clicked() {
+                                    card_action = Some(ProjAction::StartRename(
+                                        p.id.clone(),
+                                        p.name.clone(),
+                                    ));
+                                    ui.close();
+                                }
+                                if ui.button("Borrar").clicked() {
+                                    card_action = Some(ProjAction::AskDelete(p.id.clone()));
+                                    ui.close();
+                                }
+                            });
+                            if let Some(a) = card_action {
+                                action = Some(a);
+                            }
+                        }
+                        idx += 1;
                     }
-                    resp.context_menu(|ui| {
-                        if ui.button("Abrir").clicked() {
-                            card_action = Some(ProjAction::Open(p.clone()));
-                            ui.close();
-                        }
-                        if ui.button("Renombrar").clicked() {
-                            card_action =
-                                Some(ProjAction::StartRename(p.id.clone(), p.name.clone()));
-                            ui.close();
-                        }
-                        if ui.button("Borrar").clicked() {
-                            card_action = Some(ProjAction::AskDelete(p.id.clone()));
-                            ui.close();
-                        }
-                    });
-                    if let Some(a) = card_action {
-                        action = Some(a);
-                    }
-                }
-            });
-        });
+                });
+            }        });
         if open_new {
             self.reset_new_project();
         }
@@ -2324,17 +2316,28 @@ impl App {
     fn apply_proj_action(&mut self, action: Option<ProjAction>) {
         match action {
             Some(ProjAction::Open(p)) => {
+                self.card_menu = None;
+                self.confirm_delete = None;
                 self.view = View::Editor;
                 self.open_project(p);
             }
-            Some(ProjAction::AskDelete(id)) => self.confirm_delete = Some(id),
+            Some(ProjAction::AskDelete(id)) => {
+                self.confirm_delete = Some(id);
+                self.card_menu = None;
+            }
             Some(ProjAction::CancelDelete) => self.confirm_delete = None,
+            Some(ProjAction::OpenMenu(id)) => {
+                self.card_menu = Some(id);
+                self.confirm_delete = None;
+            }
+            Some(ProjAction::CancelMenu) => self.card_menu = None,
             Some(ProjAction::Delete(id)) => {
                 match delete_project(&id) {
                     Ok(()) => self.status = "Proyecto borrado".to_string(),
                     Err(err) => self.status = err,
                 }
                 self.confirm_delete = None;
+                self.card_menu = None;
                 self.projects = list_projects();
                 if self.project.as_ref().map(|p| p.id.as_str()) == Some(id.as_str()) {
                     self.project = None;
@@ -2344,6 +2347,7 @@ impl App {
                 self.rename_target = Some(id);
                 self.rename_buffer = name;
                 self.confirm_delete = None;
+                self.card_menu = None;
             }
             Some(ProjAction::RenameDone(p)) => {
                 let new_name = self.rename_buffer.trim().to_string();
@@ -3103,6 +3107,12 @@ impl eframe::App for App {
                 self.settings.transparent_window,
             ));
             self.applied_transparent = self.settings.transparent_window;
+        }
+        if !self.win_blur_applied && self.settings.transparent_window {
+            self.win_blur_applied = sincro::win_blur::apply();
+            if !self.win_blur_applied {
+                ctx.request_repaint_after(Duration::from_millis(150));
+            }
         }
         self.poll_worker(&ctx);
 
