@@ -17,7 +17,8 @@ use sincro::domain::edit::{
 };
 use sincro::domain::srt::{SrtCue, SrtFile, ms_to_timestamp, parse_srt, serialize_srt};
 use sincro::domain::vtt::serialize_vtt;
-use sincro::gemini::{generate_srt_with_fallback, test_key};
+use sincro::gemini::{generate_srt_multi, test_key};
+use sincro::srt_gen;
 use sincro::player::Player;
 use sincro::projects::{
     self, Project, delete_project, format_modified, format_relative, list_projects, load_project_srt,
@@ -1304,6 +1305,7 @@ fn draw_timeline(
 enum Msg {
     Progress(f32, String),
     Done(Box<Result<(SrtFile, AlignStats), String>>),
+    SrtReady(Box<Result<SrtFile, String>>),
     AudioLoaded(Box<Result<(Vec<f32>, Vec<f32>), String>>),
 }
 
@@ -1898,6 +1900,34 @@ impl App {
                 });
             }
         });
+        ui.add_space(10.0);
+        field_label(
+            ui,
+            "RESPALDO GRATIS (OPENROUTER / GROQ / OLLAMA LOCAL — OPCIONAL)",
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut self.settings.extra_api_url)
+                .desired_width(f32::INFINITY)
+                .hint_text("URL base: https://openrouter.ai/api/v1  ·  http://localhost:11434/v1"),
+        );
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.settings.extra_model)
+                .desired_width(f32::INFINITY)
+                .hint_text("Modelo: gemma3:4b (Ollama) · deepseek/deepseek-chat-v3-0324:free"),
+        );
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.settings.extra_api_key)
+                .password(true)
+                .desired_width(f32::INFINITY)
+                .hint_text("API key (vacío para Ollama local)"),
+        );
+        ui.label(
+            RichText::new("Se usa solo si Gemini falla o está saturado (API compatible con OpenAI).")
+                .size(10.5)
+                .color(dim()),
+        );
         ui.add_space(8.0);
         field_label(ui, "PROMPT (USÁ {lyrics} DONDE VA LA LETRA)");
         ui.add(
@@ -3213,6 +3243,98 @@ impl App {
         }
     }
 
+    fn local_media_for_gen(&self) -> Option<PathBuf> {
+        if self.show_new_project {
+            self.new_media.clone()
+        } else {
+            self.audio.clone().or_else(|| self.video.clone())
+        }
+    }
+
+    /// Genera un SRT gratis con Whisper local; si `lyrics` viene, alinea esa
+    /// letra (una línea por subtítulo) a los tiempos detectados en el audio.
+    fn start_local_srt(&mut self, audio: PathBuf, lyrics: Option<String>) {
+        let (tx, rx) = channel::<Msg>();
+        self.rx = Some(rx);
+        self.progress = 0.0;
+        self.stage = if lyrics.is_some() {
+            "Alineando la letra con Whisper…".to_string()
+        } else {
+            "Transcribiendo con Whisper (local)…".to_string()
+        };
+        let model = std::env::var("SINCRO_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+        let separate = self.separate_vocals && self.has_demucs;
+        std::thread::spawn(move || {
+            let tx_progress = tx.clone();
+            let tx_send = tx.clone();
+            let tx_whisper = tx.clone();
+            let send = move |p: f32, s: &str| {
+                let _ = tx_send.send(Msg::Progress(p, s.to_string()));
+            };
+            let result: Result<SrtFile, String> = (|| {
+                let samples = if separate {
+                    send(0.04, "Separando voz con Demucs…");
+                    let out_dir =
+                        std::env::temp_dir().join(format!("sincro-demucs-{}", std::process::id()));
+                    let status = std::process::Command::new("demucs")
+                        .args(["--two-stems", "vocals", "-n", "htdemucs", "-o"])
+                        .arg(&out_dir)
+                        .arg(&audio)
+                        .status()
+                        .map_err(|e| format!("no se pudo ejecutar demucs: {e}"))?;
+                    if !status.success() {
+                        return Err("Demucs falló al separar la voz".to_string());
+                    }
+                    let stem = audio
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("audio");
+                    let vocals = out_dir.join("htdemucs").join(stem).join("vocals.wav");
+                    send(0.12, "Cargando voz separada…");
+                    load_mono_16k(&vocals)?
+                } else {
+                    load_mono_16k(&audio)?
+                };
+                send(0.05, "Preparando modelo de Whisper…");
+                let model_path = ensure_model(&model, |done, total| {
+                    let p = match total {
+                        Some(total) if total > 0 => 0.05 + 0.10 * (done as f32 / total as f32),
+                        _ => 0.10,
+                    };
+                    let _ = tx_whisper.clone().send(Msg::Progress(
+                        p,
+                        format!("Descargando modelo… {:.0} MB", done as f32 / 1_048_576.0),
+                    ));
+                })?;
+                send(0.16, "Transcribiendo con Whisper…");
+                let words = transcribe_words(
+                    &samples,
+                    &model_path,
+                    Arc::new({
+                        let tx = tx.clone();
+                        move |pct: i32| {
+                            let p = 0.16 + 0.6 * (pct.clamp(0, 100) as f32 / 100.0);
+                            let _ = tx.send(Msg::Progress(
+                                p,
+                                "Transcribiendo con Whisper…".to_string(),
+                            ));
+                        }
+                    }),
+                    lyrics.as_deref(),
+                )?;
+                if let Some(text) = lyrics {
+                    send(0.85, "Alineando la letra…");
+                    let duration = samples.len() as f64 / 16_000.0;
+                    srt_gen::align_lyrics(&text, &words, duration).map(|(srt, _)| srt)
+                } else {
+                    send(0.85, "Armando subtítulos…");
+                    srt_gen::srt_from_words(&words)
+                }
+            })();
+            let _ = tx_progress.send(Msg::SrtReady(Box::new(result)));
+        });
+    }
+
     fn start_alignment(&mut self) {
         let (Some(srt), Some(audio)) = (self.srt.clone(), self.audio.clone()) else {
             return;
@@ -3588,6 +3710,46 @@ impl App {
                         Err(err) => {
                             self.status = format!("Error al alinear: {err}");
                         }
+                    }
+                }
+                Msg::SrtReady(result) => {
+                    done = true;
+                    match *result {
+                        Ok(srt) => {
+                            let cues = srt.cues.len();
+                            if self.show_new_project {
+                                let path = std::env::temp_dir()
+                                    .join(format!("sincro-srt-{}.srt", std::process::id()));
+                                match std::fs::write(&path, serialize_srt(&srt)) {
+                                    Ok(()) => {
+                                        self.new_srt = Some(path);
+                                        if self.new_name.trim().is_empty()
+                                            && let Some(m) = &self.new_media
+                                        {
+                                            self.new_name = m
+                                                .file_stem()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("Proyecto")
+                                                .to_string();
+                                        }
+                                        self.status = format!(
+                                            "SRT generado con Whisper ({cues} cues). Revisalo y creá el proyecto."
+                                        );
+                                    }
+                                    Err(err) => {
+                                        self.status = format!("No se pudo guardar el SRT: {err}")
+                                    }
+                                }
+                            } else {
+                                self.warnings = srt.validate();
+                                self.status =
+                                    format!("SRT generado con Whisper local ({cues} cues)");
+                                self.srt = Some(srt);
+                                self.stats = None;
+                                self.save_project_now();
+                            }
+                        }
+                        Err(err) => self.status = format!("Whisper local: {err}"),
                     }
                 }
             }
@@ -5614,7 +5776,7 @@ impl eframe::App for App {
         // ---------------- Gemini window ----------------
         if self.show_gemini {
             let mut open = true;
-            egui::Window::new("Generar SRT con Gemini")
+            egui::Window::new("Generar SRT con IA")
                 .open(&mut open)
                 .collapsible(false)
                 .default_width(480.0)
@@ -5651,9 +5813,18 @@ impl eframe::App for App {
                                 let model = self.settings.gemini_model.clone();
                                 let lyrics = self.gemini_lyrics.clone();
                                 let prompt = self.settings.gemini_prompt.clone();
+                                let extra_url = self.settings.extra_api_url.clone();
+                                let extra_key = self.settings.extra_api_key.clone();
+                                let extra_model = self.settings.extra_model.clone();
                                 std::thread::spawn(move || {
-                                    let _ = tx.send(generate_srt_with_fallback(
-                                        &key, &model, &lyrics, &prompt,
+                                    let _ = tx.send(generate_srt_multi(
+                                        &key,
+                                        &model,
+                                        &lyrics,
+                                        &prompt,
+                                        &extra_url,
+                                        &extra_key,
+                                        &extra_model,
                                     ));
                                 });
                             }
@@ -5661,7 +5832,9 @@ impl eframe::App for App {
                         if self.gemini_busy {
                             ui.spinner();
                             ui.label(RichText::new("Generando…").size(12.0).color(muted()));
-                        } else if self.settings.gemini_api_key.is_empty() {
+                        } else if self.settings.gemini_api_key.is_empty()
+                            && self.settings.extra_api_url.trim().is_empty()
+                        {
                             ui.label(
                                 RichText::new("Configurá la API key en ⚙ Ajustes")
                                     .size(11.0)
@@ -5669,6 +5842,73 @@ impl eframe::App for App {
                             );
                         }
                     });
+                    ui.add_space(12.0);
+                    settings_divider(ui);
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Gratis y local (Whisper, sin internet ni API)")
+                            .size(12.5)
+                            .color(text()),
+                    );
+                    let media = self.local_media_for_gen();
+                    let busy = self.rx.is_some() || self.gemini_busy;
+                    ui.label(
+                        RichText::new(match &media {
+                            Some(p) => format!(
+                                "Audio: {}",
+                                p.file_name().and_then(|n| n.to_str()).unwrap_or("archivo")
+                            ),
+                            None => "Elegí un audio/video en «Nuevo proyecto» o abrí un proyecto para poder transcribir."
+                                .to_string(),
+                        })
+                        .size(11.0)
+                        .color(muted()),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(media.is_some() && !busy, |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("🎙 Generar SRT con Whisper").strong(),
+                                    )
+                                    .fill(accent()),
+                                )
+                                .on_hover_text(
+                                    "Transcribe el audio con Whisper local y arma los subtítulos. Gratis, sin API.",
+                                )
+                                .clicked()
+                                && let Some(a) = media.clone()
+                            {
+                                self.start_local_srt(a, None);
+                            }
+                        });
+                        let has_lyrics = !self.gemini_lyrics.trim().is_empty();
+                        ui.add_enabled_ui(media.is_some() && has_lyrics && !busy, |ui| {
+                            if ui
+                                .add(egui::Button::new(RichText::new("Alinear la letra con Whisper")))
+                                .on_hover_text(
+                                    "Usa la letra de arriba (una línea por subtítulo) y los tiempos que detecta Whisper en el audio.",
+                                )
+                                .clicked()
+                                && let Some(a) = media.clone()
+                            {
+                                let lyrics = self.gemini_lyrics.clone();
+                                self.start_local_srt(a, Some(lyrics));
+                            }
+                        });
+                    });
+                    if self.rx.is_some() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::ProgressBar::new(self.progress)
+                                    .desired_width(260.0)
+                                    .animate(true),
+                            );
+                            ui.label(RichText::new(&self.stage).size(11.0).color(muted()));
+                        });
+                    }
                 });
             if !open {
                 self.show_gemini = false;

@@ -36,6 +36,12 @@ pub struct Settings {
     #[serde(default = "default_blur")]
     pub blur: f32,
     #[serde(default)]
+    pub extra_api_url: String,
+    #[serde(default)]
+    pub extra_api_key: String,
+    #[serde(default)]
+    pub extra_model: String,
+    #[serde(default)]
     pub export_dir: String,
     #[serde(default = "default_true")]
     pub ask_export: bool,
@@ -82,6 +88,9 @@ impl Default for Settings {
             radius: default_radius(),
             glow_borders: true,
             blur: default_blur(),
+            extra_api_url: String::new(),
+            extra_api_key: String::new(),
+            extra_model: String::new(),
             export_dir: String::new(),
             ask_export: true,
         }

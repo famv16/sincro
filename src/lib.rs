@@ -6,3 +6,4 @@ pub mod projects;
 pub mod settings;
 pub mod whisper;
 pub mod win_blur;
+pub mod srt_gen;
