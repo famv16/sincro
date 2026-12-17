@@ -1311,6 +1311,45 @@ enum Msg {
     AudioLoaded(Box<Result<(Vec<f32>, Vec<f32>), String>>),
 }
 
+enum DlMsg {
+    Progress(Option<u64>, Option<u64>),
+    Done(Result<PathBuf, String>),
+}
+
+struct Download {
+    name: String,
+    rx: Receiver<DlMsg>,
+    notice_id: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum NoticeKind {
+    Info,
+    Ok,
+    Warn,
+    Error,
+}
+
+impl NoticeKind {
+    fn color(self) -> Color32 {
+        match self {
+            NoticeKind::Info => Color32::from_rgb(147, 133, 255),
+            NoticeKind::Ok => OK,
+            NoticeKind::Warn => WARN,
+            NoticeKind::Error => BAD,
+        }
+    }
+}
+
+struct Notice {
+    id: u64,
+    title: String,
+    detail: String,
+    kind: NoticeKind,
+    progress: Option<f32>,
+    active: bool,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum DragMode {
     Move,
@@ -1401,8 +1440,12 @@ struct App {
     confirm_delete: Option<String>,
     proj_status: ProjStatusFilter,
     proj_date: ProjDateFilter,
-    settings_scroll_to: Option<usize>,
     new_pick: Option<u8>,
+    notices: Vec<Notice>,
+    notice_seq: u64,
+    notices_open: bool,
+    downloads: Vec<Download>,
+    model_notice: Option<u64>,
     clipboard_cue: Option<SrtCue>,
     video: Option<PathBuf>,
     video_frames: Vec<(f64, PathBuf)>,
@@ -1471,8 +1514,12 @@ impl Default for App {
             confirm_delete: None,
             proj_status: ProjStatusFilter::All,
             proj_date: ProjDateFilter::Any,
-            settings_scroll_to: None,
             new_pick: None,
+            notices: Vec::new(),
+            notice_seq: 1,
+            notices_open: false,
+            downloads: Vec::new(),
+            model_notice: None,
             clipboard_cue: None,
             video: None,
             video_frames: Vec::new(),
@@ -1823,36 +1870,135 @@ impl App {
         );
     }
 
-    fn settings_section_whisper(&mut self, ui: &mut egui::Ui, _transparent: bool) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Modelo").size(12.0).color(muted()));
-            ui.add_space(8.0);
-            let current = if self.settings.whisper_model.trim().is_empty() {
-                DEFAULT_MODEL.to_string()
-            } else {
-                self.settings.whisper_model.clone()
-            };
-            egui::ComboBox::from_id_salt("whisper-model-setting")
-                .selected_text(current.clone())
-                .show_ui(ui, |ui| {
-                    for (id, desc) in MODEL_OPTIONS {
-                        if ui
-                            .selectable_label(
-                                self.settings.whisper_model == *id,
-                                format!("{id} · {desc}"),
-                            )
-                            .clicked()
-                        {
-                            self.settings.whisper_model = (*id).to_string();
-                        }
-                    }
-                });
-        });
+    fn settings_section_whisper(&mut self, ui: &mut egui::Ui, transparent: bool) {
         ui.label(
-            RichText::new("Se descarga solo la primera vez (Whisper local, gratis).")
+            RichText::new("MODELOS LOCALES (GRATIS, SIN INTERNET)")
+                .size(9.5)
+                .color(dim())
+                .strong(),
+        );
+        ui.add_space(4.0);
+        let env_model = std::env::var("SINCRO_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let mut choose: Option<String> = None;
+        let mut download: Option<String> = None;
+        for (id, desc) in MODEL_OPTIONS {
+            let installed = sincro::whisper::installed_model_bytes(id);
+            let active = self.settings.whisper_model == *id;
+            let downloading = self.downloads.iter().any(|d| d.name == *id);
+            egui::Frame::new()
+                .fill(if active {
+                    glass(transparent, 124, 108, 246, 40)
+                } else {
+                    glass(transparent, 18, 22, 36, 190)
+                })
+                .stroke(Stroke::new(1.0, if active { accent() } else { border() }))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(*id).font(bold(12.5)).color(text()));
+                        ui.label(RichText::new(*desc).size(10.5).color(dim()));
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                match installed {
+                                    Some(bytes) if !downloading => {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "✓ {:.0} MB",
+                                                bytes as f32 / 1_048_576.0
+                                            ))
+                                            .size(10.5)
+                                            .color(OK),
+                                        );
+                                        if active {
+                                            ui.label(
+                                                RichText::new("● en uso").size(10.5).color(OK),
+                                            );
+                                        } else if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Usar").size(11.0),
+                                                )
+                                                .corner_radius(CornerRadius::same(9)),
+                                            )
+                                            .clicked()
+                                        {
+                                            choose = Some((*id).to_string());
+                                        }
+                                    }
+                                    Some(_) => {
+                                        ui.label(
+                                            RichText::new("descargando…")
+                                                .size(10.5)
+                                                .color(muted()),
+                                        );
+                                    }
+                                    None => {
+                                        if downloading {
+                                            ui.label(
+                                                RichText::new("descargando…")
+                                                    .size(10.5)
+                                                    .color(muted()),
+                                            );
+                                        } else {
+                                            if active {
+                                                ui.label(
+                                                    RichText::new("● elegido")
+                                                        .size(10.5)
+                                                        .color(accent()),
+                                                );
+                                            }
+                                            ui.label(
+                                                RichText::new("no instalado")
+                                                    .size(10.5)
+                                                    .color(dim()),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Descargar").size(11.0),
+                                                    )
+                                                    .corner_radius(CornerRadius::same(9)),
+                                                )
+                                                .clicked()
+                                            {
+                                                download = Some((*id).to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        if let Some(m) = choose {
+            self.settings.whisper_model = m;
+        }
+        if let Some(m) = download {
+            self.start_download(&m);
+        }
+        if let Some(env) = env_model {
+            ui.label(
+                RichText::new(format!(
+                    "La variable SINCRO_MODEL={env} tiene prioridad sobre esta elección."
+                ))
+                .size(10.5)
+                .color(WARN),
+            );
+        } else {
+            ui.label(
+                RichText::new(
+                    "El modelo en uso se usa para transcribir y alinear. Si pedís transcribir sin tenerlo, se descarga solo y avisa en las notificaciones.",
+                )
                 .size(10.5)
                 .color(dim()),
-        );
+            );
+        }
         ui.add_space(10.0);
         let mut enabled_click = false;
         ui.horizontal(|ui| {
@@ -1874,24 +2020,53 @@ impl App {
                     .color(dim()),
             );
         }
-        ui.add_space(12.0);
-        field_label(ui, "NUBE GRATIS — GROQ (OPCIONAL)");
+        ui.add_space(14.0);
+        settings_divider(ui);
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("NUBE — GROQ (GRATIS, OPCIONAL)")
+                .size(9.5)
+                .color(dim())
+                .strong(),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Sacá tu API key gratis en").size(11.0).color(muted()));
+            ui.hyperlink_to(
+                RichText::new("console.groq.com/keys").size(11.0).color(accent()),
+                "https://console.groq.com/keys",
+            );
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Copiar link").size(10.5).color(dim()))
+                        .frame(false),
+                )
+                .clicked()
+            {
+                ui.ctx().copy_text("https://console.groq.com/keys".to_string());
+            }
+        });
+        ui.add_space(4.0);
+        field_label(ui, "API KEY DE GROQ");
         ui.add(
             egui::TextEdit::singleline(&mut self.settings.groq_api_key)
                 .password(true)
                 .desired_width(f32::INFINITY)
-                .hint_text("API key de Groq (gratis en console.groq.com)"),
+                .hint_text("gsk_…"),
         );
-        ui.add_space(4.0);
+        ui.add_space(6.0);
+        field_label(ui, "MODELO");
         ui.add(
             egui::TextEdit::singleline(&mut self.settings.groq_model)
                 .desired_width(f32::INFINITY)
                 .hint_text("whisper-large-v3-turbo"),
         );
         ui.label(
-            RichText::new("Whisper large en la nube: mejor texto y sin CPU (sube el audio, gratis).")
-                .size(10.5)
-                .color(dim()),
+            RichText::new(
+                "Whisper large en la nube: más preciso y sin CPU ni descarga. Límites gratis: ~2 h de audio por hora y ~8 h por día.",
+            )
+            .size(10.5)
+            .color(dim()),
         );
     }
 
@@ -2087,6 +2262,7 @@ impl App {
         let total_w = ui.available_width();
         let narrow = total_w < 800.0;
         let names = ["Apariencia", "Reproductor", "Whisper", "Gemini", "Datos", "Atajos"];
+        let idx = self.settings_section.min(5);
 
         if narrow {
             ui.horizontal_wrapped(|ui| {
@@ -2110,109 +2286,34 @@ impl App {
                     );
                     if btn.clicked() {
                         self.settings_section = i;
-                        self.settings_scroll_to = Some(i);
                     }
                 }
             });
             ui.add_space(10.0);
-        }
-
-        let full = ui.available_rect_before_wrap();
-        let nav_w = if narrow { 0.0 } else { 168.0 };
-        let gap = if narrow { 0.0 } else { 14.0 };
-        let content_x = full.min.x + nav_w + gap;
-        let content_w = (full.max.x - content_x).max(240.0);
-        let content_rect = egui::Rect::from_min_size(
-            egui::pos2(content_x, full.min.y),
-            egui::vec2(content_w, full.height()),
-        );
-        let nav_rect = egui::Rect::from_min_size(full.min, egui::vec2(nav_w, full.height()));
-        ui.allocate_rect(full, Sense::hover());
-
-        let mut ypos = [0f32; 6];
-        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    card_frame(transparent)
-                        .inner_margin(egui::Margin::symmetric(18, 16))
-                        .show(ui, |ui| {
-                            ui.set_width((content_w - 36.0).max(200.0));
-                            ypos[0] = ui.cursor().min.y;
-                            self.settings_section(
-                                ui,
-                                "Apariencia",
-                                "Tema y color de la app.",
-                                |s, ui| s.settings_section_apariencia(ui, transparent),
-                            );
-                            ui.add_space(16.0);
-                            settings_divider(ui);
-                            ypos[1] = ui.cursor().min.y;
-                            self.settings_section(
-                                ui,
-                                "Reproductor",
-                                "Velocidad y volumen por defecto.",
-                                |s, ui| s.settings_section_reproductor(ui),
-                            );
-                            ui.add_space(16.0);
-                            settings_divider(ui);
-                            ypos[2] = ui.cursor().min.y;
-                            self.settings_section(
-                                ui,
-                                "Whisper",
-                                "Alineación y transcripción.",
-                                |s, ui| s.settings_section_whisper(ui, transparent),
-                            );
-                            ui.add_space(16.0);
-                            settings_divider(ui);
-                            ypos[3] = ui.cursor().min.y;
-                            self.settings_section(
-                                ui,
-                                "Gemini",
-                                "Generación de SRT con IA.",
-                                |s, ui| s.settings_section_gemini(ui, transparent),
-                            );
-                            ui.add_space(16.0);
-                            settings_divider(ui);
-                            ypos[4] = ui.cursor().min.y;
-                            self.settings_section(
-                                ui,
-                                "Datos",
-                                "Proyectos, carpeta de datos y exportación.",
-                                |s, ui| s.settings_section_datos(ui, transparent),
-                            );
-                            ui.add_space(16.0);
-                            settings_divider(ui);
-                            ypos[5] = ui.cursor().min.y;
-                            self.settings_section(
-                                ui,
-                                "Atajos",
-                                "Teclas del editor.",
-                                |s, ui| s.settings_section_atajos(ui),
-                            );
-                            ui.add_space(10.0);
-                        });
-                    if let Some(j) = self.settings_scroll_to.take() {
-                        self.settings_section = j;
-                        let r = egui::Rect::from_min_size(
-                            egui::pos2(ui.min_rect().left(), ypos[j]),
-                            egui::vec2(ui.available_width(), 1.0),
-                        );
-                        ui.scroll_to_rect(r, Some(egui::Align::TOP));
-                    } else {
-                        let top_vis = ui.clip_rect().top() + 60.0;
-                        let mut act = 0usize;
-                        for i in 0..6 {
-                            if ypos[i] <= top_vis {
-                                act = i;
-                            }
-                        }
-                        self.settings_section = act;
-                    }
+                    self.settings_single_card(ui, transparent, idx);
                 });
-        });
-
-        if !narrow {
+        } else {
+            let nav_w = 168.0_f32;
+            let gap = 14.0_f32;
+            let full = ui.available_rect_before_wrap();
+            ui.allocate_rect(full, Sense::hover());
+            let content_x = full.min.x + nav_w + gap;
+            let content_rect = egui::Rect::from_min_size(
+                egui::pos2(content_x, full.min.y),
+                egui::vec2((full.max.x - content_x).max(240.0), full.height()),
+            );
+            let nav_rect =
+                egui::Rect::from_min_size(full.min, egui::vec2(nav_w, full.height()));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.settings_single_card(ui, transparent, idx);
+                    });
+            });
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(nav_rect)
@@ -2238,7 +2339,6 @@ impl App {
                         );
                         if resp.clicked() {
                             self.settings_section = i;
-                            self.settings_scroll_to = Some(i);
                         }
                         ui.add_space(2.0);
                     }
@@ -2247,6 +2347,52 @@ impl App {
         }
     }
 
+    fn settings_single_card(&mut self, ui: &mut egui::Ui, transparent: bool, idx: usize) {
+        let width = (ui.available_width() - 36.0).max(200.0);
+        card_frame(transparent)
+            .inner_margin(egui::Margin::symmetric(18, 16))
+            .show(ui, |ui| {
+                ui.set_width(width);
+                match idx {
+                    0 => self.settings_section(
+                        ui,
+                        "Apariencia",
+                        "Tema y color de la app.",
+                        |s, ui| s.settings_section_apariencia(ui, transparent),
+                    ),
+                    1 => self.settings_section(
+                        ui,
+                        "Reproductor",
+                        "Velocidad y volumen por defecto.",
+                        |s, ui| s.settings_section_reproductor(ui),
+                    ),
+                    2 => self.settings_section(
+                        ui,
+                        "Whisper",
+                        "Transcripción y alineación: modelos locales y nube.",
+                        |s, ui| s.settings_section_whisper(ui, transparent),
+                    ),
+                    3 => self.settings_section(
+                        ui,
+                        "Gemini",
+                        "Generación de SRT con IA de texto.",
+                        |s, ui| s.settings_section_gemini(ui, transparent),
+                    ),
+                    4 => self.settings_section(
+                        ui,
+                        "Datos",
+                        "Proyectos, carpeta de datos y exportación.",
+                        |s, ui| s.settings_section_datos(ui, transparent),
+                    ),
+                    _ => self.settings_section(
+                        ui,
+                        "Atajos",
+                        "Teclas del editor.",
+                        |s, ui| s.settings_section_atajos(ui),
+                    ),
+                }
+            });
+    }
 
     fn reset_new_project(&mut self) {
         self.new_srt = None;
@@ -3311,6 +3457,18 @@ impl App {
         let cloud_model = self.settings.groq_model.clone();
         let model = self.whisper_model();
         let separate = self.separate_vocals && self.has_demucs && !cloud;
+        if !cloud
+            && sincro::whisper::installed_model_bytes(&model).is_none()
+            && self.model_notice.is_none()
+        {
+            let id = self.notify(
+                format!("Descargando modelo {model}"),
+                "Se descarga una sola vez; la transcripción arranca al terminar.".to_string(),
+                NoticeKind::Info,
+                Some(0.0),
+            );
+            self.model_notice = Some(id);
+        }
         std::thread::spawn(move || {
             let tx_progress = tx.clone();
             let tx_send = tx.clone();
@@ -3403,6 +3561,17 @@ impl App {
         self.stats = None;
 
         let model = self.whisper_model();
+        if sincro::whisper::installed_model_bytes(&model).is_none()
+            && self.model_notice.is_none()
+        {
+            let id = self.notify(
+                format!("Descargando modelo {model}"),
+                "Se descarga una sola vez; la alineación arranca al terminar.".to_string(),
+                NoticeKind::Info,
+                Some(0.0),
+            );
+            self.model_notice = Some(id);
+        }
         let separate = self.separate_vocals && self.has_demucs;
         std::thread::spawn(move || {
             let tx_progress = tx.clone();
@@ -3642,6 +3811,152 @@ impl App {
         }
     }
 
+    fn notify(
+        &mut self,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        kind: NoticeKind,
+        progress: Option<f32>,
+    ) -> u64 {
+        let id = self.notice_seq;
+        self.notice_seq += 1;
+        self.notices.push(Notice {
+            id,
+            title: title.into(),
+            detail: detail.into(),
+            kind,
+            progress,
+            active: progress.is_some(),
+        });
+        id
+    }
+
+    fn update_notice(
+        &mut self,
+        id: u64,
+        title: Option<String>,
+        detail: Option<String>,
+        kind: Option<NoticeKind>,
+        progress: Option<Option<f32>>,
+        active: Option<bool>,
+    ) {
+        if let Some(n) = self.notices.iter_mut().find(|n| n.id == id) {
+            if let Some(t) = title {
+                n.title = t;
+            }
+            if let Some(d) = detail {
+                n.detail = d;
+            }
+            if let Some(k) = kind {
+                n.kind = k;
+            }
+            if let Some(p) = progress {
+                n.progress = p;
+            }
+            if let Some(a) = active {
+                n.active = a;
+            }
+        }
+    }
+
+    fn start_download(&mut self, name: &str) {
+        if self.downloads.iter().any(|d| d.name == name) {
+            return;
+        }
+        if sincro::whisper::installed_model_bytes(name).is_some() {
+            return;
+        }
+        let model = name.to_string();
+        let (tx, rx) = channel::<DlMsg>();
+        let notice_id = self.notify(
+            format!("Descargando modelo {model}"),
+            "Se descarga una sola vez; podés seguir usando la app.".to_string(),
+            NoticeKind::Info,
+            Some(0.0),
+        );
+        self.downloads.push(Download {
+            name: model.clone(),
+            rx,
+            notice_id,
+        });
+        std::thread::spawn(move || {
+            let result = ensure_model(&model, |done, total| {
+                let _ = tx.send(DlMsg::Progress(Some(done), total));
+            });
+            let _ = tx.send(DlMsg::Done(result));
+        });
+    }
+
+    fn poll_downloads(&mut self, ctx: &egui::Context) {
+        if self.downloads.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.downloads.len() {
+            let mut finished: Option<Result<PathBuf, String>> = None;
+            let mut last: Option<(u64, Option<u64>)> = None;
+            loop {
+                match self.downloads[i].rx.try_recv() {
+                    Ok(DlMsg::Progress(done, total)) => {
+                        if let Some(d) = done {
+                            last = Some((d, total));
+                        }
+                    }
+                    Ok(DlMsg::Done(res)) => {
+                        finished = Some(res);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            let notice_id = self.downloads[i].notice_id;
+            let name = self.downloads[i].name.clone();
+            if let Some((done, total)) = last {
+                let detail = match total {
+                    Some(t) if t > 0 => format!(
+                        "{:.0} de {:.0} MB",
+                        done as f32 / 1_048_576.0,
+                        t as f32 / 1_048_576.0
+                    ),
+                    _ => format!("{:.0} MB", done as f32 / 1_048_576.0),
+                };
+                let prog = total.filter(|t| *t > 0).map(|t| done as f32 / t as f32);
+                self.update_notice(notice_id, None, Some(detail), None, Some(prog), None);
+            }
+            if let Some(res) = finished {
+                match res {
+                    Ok(p) => {
+                        self.status = format!("Modelo {name} listo");
+                        self.update_notice(
+                            notice_id,
+                            Some(format!("Modelo {name} descargado")),
+                            Some(p.display().to_string()),
+                            Some(NoticeKind::Ok),
+                            Some(None),
+                            Some(false),
+                        );
+                    }
+                    Err(err) => {
+                        self.status = format!("No se pudo descargar {name}: {err}");
+                        self.update_notice(
+                            notice_id,
+                            Some(format!("Error descargando {name}")),
+                            Some(err),
+                            Some(NoticeKind::Error),
+                            Some(None),
+                            Some(false),
+                        );
+                    }
+                }
+                self.downloads.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(120));
+    }
+
     fn poll_worker(&mut self, ctx: &egui::Context) {
         if let Some(rx) = self.test_rx.take() {
             match rx.try_recv() {
@@ -3733,6 +4048,28 @@ impl App {
         for msg in events {
             match msg {
                 Msg::Progress(p, stage) => {
+                    if let Some(id) = self.model_notice {
+                        if stage.contains("Descargando modelo") {
+                            self.update_notice(
+                                id,
+                                None,
+                                Some(stage.clone()),
+                                None,
+                                Some(Some(p)),
+                                None,
+                            );
+                        } else {
+                            self.update_notice(
+                                id,
+                                Some("Modelo descargado".to_string()),
+                                None,
+                                Some(NoticeKind::Ok),
+                                Some(None),
+                                Some(false),
+                            );
+                            self.model_notice = None;
+                        }
+                    }
                     self.progress = p;
                     self.stage = stage;
                 }
@@ -3751,6 +4088,16 @@ impl App {
                 }
                 Msg::Done(result) => {
                     done = true;
+                    if let Some(id) = self.model_notice.take() {
+                        self.update_notice(
+                            id,
+                            Some("Modelo descargado".to_string()),
+                            None,
+                            Some(NoticeKind::Ok),
+                            Some(None),
+                            Some(false),
+                        );
+                    }
                     match *result {
                         Ok((srt, stats)) => {
                             self.warnings = srt.validate();
@@ -3771,6 +4118,16 @@ impl App {
                 }
                 Msg::SrtReady(result) => {
                     done = true;
+                    if let Some(id) = self.model_notice.take() {
+                        self.update_notice(
+                            id,
+                            Some("Modelo descargado".to_string()),
+                            None,
+                            Some(NoticeKind::Ok),
+                            Some(None),
+                            Some(false),
+                        );
+                    }
                     match *result {
                         Ok(srt) => {
                             let cues = srt.cues.len();
@@ -3857,6 +4214,7 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(150));
             }
         }
+        self.poll_downloads(&ctx);
         self.poll_worker(&ctx);
 
         // Load the video frame for the current playhead position.
@@ -4050,6 +4408,27 @@ impl eframe::App for App {
                             Color32::from_rgb(199, 210, 254),
                             Color32::from_rgba_unmultiplied(124, 108, 246, 44),
                         );
+                    }
+                    if !self.notices.is_empty() {
+                        let active = self.notices.iter().find(|n| n.active).map(|n| {
+                            match n.progress {
+                                Some(p) => format!("⬇ {} {:.0}%", n.title.replace("Descargando modelo ", "modelo "), p * 100.0),
+                                None => format!("⬇ {}", n.title),
+                            }
+                        });
+                        let label = active
+                            .unwrap_or_else(|| format!("Notificaciones ({})", self.notices.len()));
+                        let btn = ui.add(
+                            egui::Button::new(RichText::new(label).size(10.5).color(muted()))
+                                .fill(glass(transparent, 20, 25, 42, 210))
+                                .stroke(Stroke::new(1.0, border()))
+                                .corner_radius(CornerRadius::same(11))
+                                .min_size(egui::vec2(0.0, 22.0)),
+                        );
+                        if btn.clicked() {
+                            self.notices_open = !self.notices_open;
+                        }
+                        ui.add_space(6.0);
                     }
                     let avail = (ui.available_width() - 100.0).max(0.0);
                     let (_, drag) =
@@ -6088,6 +6467,75 @@ impl eframe::App for App {
             }
         }
 
+        if self.notices_open {
+            let mut open = true;
+            egui::Window::new("Notificaciones")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(380.0)
+                .show(&ctx, |ui| {
+                    if self.notices.is_empty() {
+                        ui.label(
+                            RichText::new("No hay notificaciones.").size(12.0).color(muted()),
+                        );
+                    }
+                    let mut dismiss: Option<u64> = None;
+                    for n in &self.notices {
+                        ui.horizontal(|ui| {
+                            let (r, _) =
+                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 3.5, n.kind.color());
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(&n.title).size(12.5).color(text()).strong(),
+                                );
+                                if !n.detail.is_empty() {
+                                    ui.label(
+                                        RichText::new(&n.detail).size(11.0).color(muted()),
+                                    );
+                                }
+                                if let Some(p) = n.progress {
+                                    ui.add(
+                                        egui::ProgressBar::new(p.clamp(0.0, 1.0))
+                                            .desired_width(260.0)
+                                            .animate(true),
+                                    );
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("✕").size(11.0).color(dim()),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    dismiss = Some(n.id);
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                    }
+                    if let Some(id) = dismiss {
+                        self.notices.retain(|n| n.id != id);
+                    }
+                    if !self.notices.is_empty() {
+                        ui.add_space(4.0);
+                        if ui
+                            .add(egui::Button::new(RichText::new("Limpiar todo").size(11.5)))
+                            .clicked()
+                        {
+                            self.notices.clear();
+                        }
+                    }
+                });
+            if !open {
+                self.notices_open = false;
+            }
+        }
+
         window_resize_grips(ui);
 
         // Ajustes: se aplican al instante y también se guardan solos.
@@ -6238,6 +6686,10 @@ fn main() -> eframe::Result {
             let mut app = App::default();
             match std::env::var("SINCRO_START").as_deref() {
                 Ok("settings") => app.view = View::Settings,
+                Ok("whisper") => {
+                    app.view = View::Settings;
+                    app.settings_section = 2;
+                }
                 Ok("new") => app.reset_new_project(),
                 Ok("ia") => app.show_gemini = true,
                 _ => {}

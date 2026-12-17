@@ -114,6 +114,14 @@ pub fn model_path(name: &str) -> PathBuf {
     models_dir().join(format!("ggml-{name}.bin"))
 }
 
+/// Size in bytes when the model file is already downloaded.
+pub fn installed_model_bytes(name: &str) -> Option<u64> {
+    std::fs::metadata(model_path(name))
+        .ok()
+        .filter(|m| m.len() > 1_000_000)
+        .map(|m| m.len())
+}
+
 /// Download the ggml model if it is missing. `progress(done_bytes, total_bytes)`.
 pub fn ensure_model(
     name: &str,
