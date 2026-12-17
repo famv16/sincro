@@ -6689,7 +6689,7 @@ impl eframe::App for App {
                     draw_logo(ui, 22.0);
                     ui.add_space(4.0);
                     ui.label(RichText::new("Sincro").font(bold(15.5)).color(text()));
-                    pill(ui, "v0.1", muted(), glass(transparent, 24, 29, 45, 210));
+                    pill(ui, "v1.0", muted(), glass(transparent, 24, 29, 45, 210));
                     ui.add_space(6.0);
                     if let Some(proj) = &self.project {
                         pill(
