@@ -711,29 +711,168 @@ fn bell_button(ui: &mut egui::Ui, notices: &[Notice], open: bool) -> egui::Respo
     resp
 }
 
-fn window_button(ui: &mut egui::Ui, glyph: &str, close: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 22.0), Sense::click());
-    let hovered = resp.hovered();
-    let bg = if close && hovered {
-        Color32::from_rgb(220, 60, 60)
-    } else if hovered {
-        Color32::from_rgb(40, 46, 68)
-    } else {
-        Color32::TRANSPARENT
+fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let a = a.to_srgba_unmultiplied();
+    let b = b.to_srgba_unmultiplied();
+    let ch = |i: usize| -> u8 {
+        (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(12.0),
-        if close && hovered {
-            Color32::WHITE
-        } else {
-            muted()
-        },
-    );
-    resp.clicked()
+    Color32::from_rgba_unmultiplied(ch(0), ch(1), ch(2), ch(3))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WinControl {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+fn win_control(ui: &mut egui::Ui, kind: WinControl, maximized: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 24.0), Sense::click());
+    let hovered = resp.hovered() || resp.is_pointer_button_down_on();
+    let t = ui.ctx().animate_bool_with_time(resp.id, hovered, 0.12);
+    let press = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.06);
+    let p = ui.painter();
+    match kind {
+        WinControl::Close if t > 0.005 => {
+            p.circle_filled(
+                rect.center(),
+                15.0,
+                Color32::from_rgba_unmultiplied(239, 68, 68, (t * 40.0) as u8),
+            );
+            p.rect_filled(
+                rect,
+                CornerRadius::same(9),
+                mix_color(
+                    Color32::TRANSPARENT,
+                    Color32::from_rgb(226, 74, 84),
+                    t,
+                ),
+            );
+        }
+        WinControl::Maximize if t > 0.005 => {
+            p.rect_filled(
+                rect,
+                CornerRadius::same(9),
+                mix_color(
+                    Color32::TRANSPARENT,
+                    Color32::from_rgba_unmultiplied(124, 108, 246, 130),
+                    t,
+                ),
+            );
+        }
+        WinControl::Minimize if t > 0.005 => {
+            p.rect_filled(
+                rect,
+                CornerRadius::same(9),
+                mix_color(
+                    Color32::TRANSPARENT,
+                    Color32::from_rgba_unmultiplied(148, 163, 184, 80),
+                    t,
+                ),
+            );
+        }
+        _ => {}
+    }
+    let hover_icon = match kind {
+        WinControl::Close => Color32::WHITE,
+        _ => text(),
+    };
+    let col = mix_color(muted(), hover_icon, t);
+    let c = rect.center() + egui::vec2(0.0, press * 0.5);
+    let stroke = Stroke::new(1.65, col);
+    match kind {
+        WinControl::Minimize => {
+            let y = c.y + 0.5;
+            p.line_segment(
+                [egui::pos2(c.x - 4.4, y), egui::pos2(c.x + 4.4, y)],
+                stroke,
+            );
+        }
+        WinControl::Close => {
+            let s = 3.9;
+            p.line_segment(
+                [egui::pos2(c.x - s, c.y - s), egui::pos2(c.x + s, c.y + s)],
+                stroke,
+            );
+            p.line_segment(
+                [egui::pos2(c.x - s, c.y + s), egui::pos2(c.x + s, c.y - s)],
+                stroke,
+            );
+        }
+        WinControl::Maximize => {
+            let thin = Stroke::new(1.5, col);
+            if maximized {
+                // Restaurar: ventana delante + bordes visibles de la del fondo.
+                let front = egui::Rect::from_center_size(
+                    c + egui::vec2(1.0, 1.0),
+                    egui::vec2(6.6, 6.6),
+                );
+                p.rect_stroke(
+                    front,
+                    CornerRadius::same(2),
+                    thin,
+                    egui::StrokeKind::Inside,
+                );
+                let x0 = c.x - 3.6;
+                let y0 = c.y - 3.6;
+                p.line_segment(
+                    [egui::pos2(x0 + 2.2, y0), egui::pos2(c.x + 0.6, y0)],
+                    thin,
+                );
+                p.line_segment(
+                    [egui::pos2(x0, y0 + 2.2), egui::pos2(x0, c.y + 0.6)],
+                    thin,
+                );
+            } else {
+                let sq = egui::Rect::from_center_size(c, egui::vec2(8.2, 8.2));
+                p.rect_stroke(
+                    sq,
+                    CornerRadius::same(2),
+                    thin,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
+    let tip = match kind {
+        WinControl::Minimize => "Minimizar",
+        WinControl::Maximize if maximized => "Restaurar",
+        WinControl::Maximize => "Maximizar",
+        WinControl::Close => "Cerrar",
+    };
+    resp.on_hover_text(tip)
+}
+
+fn window_controls(
+    ui: &mut egui::Ui,
+    maximized: bool,
+    transparent: bool,
+) -> Option<WinControl> {
+    let mut action = None;
+    egui::Frame::new()
+        .fill(glass(transparent, 20, 25, 42, 130))
+        .stroke(Stroke::new(1.0, border()))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for kind in [
+                    WinControl::Minimize,
+                    WinControl::Maximize,
+                    WinControl::Close,
+                ] {
+                    if win_control(ui, kind, maximized).clicked() {
+                        action = Some(kind);
+                    }
+                }
+            });
+        });
+    action
 }
 
 struct CueView {
@@ -4757,11 +4896,12 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::new()
                     .fill(surface(transparent))
-                    .inner_margin(egui::Margin::symmetric(12, 7))
+                    .inner_margin(egui::Margin::symmetric(14, 6))
                     .stroke(Stroke::new(1.0, border())),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                     draw_logo(ui, 22.0);
                     ui.add_space(4.0);
                     ui.label(RichText::new("Sincro").font(bold(15.5)).color(text()));
@@ -4775,14 +4915,13 @@ impl eframe::App for App {
                             Color32::from_rgba_unmultiplied(124, 108, 246, 44),
                         );
                     }
-                    let avail = (ui.available_width() - 136.0).max(0.0);
+                    let avail = (ui.available_width() - 150.0).max(0.0);
                     let (_, drag) =
-                        ui.allocate_exact_size(egui::vec2(avail, 22.0), Sense::click_and_drag());
+                        ui.allocate_exact_size(egui::vec2(avail, 24.0), Sense::click_and_drag());
                     if drag.drag_started() {
                         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     }
                     if drag.double_clicked() {
-                        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                     }
 
@@ -4809,15 +4948,19 @@ impl eframe::App for App {
                     if bell.on_hover_text(bell_tip).clicked() {
                         self.notices_open = !self.notices_open;
                     }
-                    if window_button(ui, "—", false) {
-                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-                    }
-                    if window_button(ui, "▢", false) {
-                        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-                    }
-                    if window_button(ui, "✕", true) {
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    ui.add_space(6.0);
+                    if let Some(action) = window_controls(ui, maximized, transparent) {
+                        match action {
+                            WinControl::Minimize => {
+                                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                            }
+                            WinControl::Maximize => {
+                                ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                            }
+                            WinControl::Close => {
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                        }
                     }
                 });
             });
