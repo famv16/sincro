@@ -33,6 +33,7 @@ pub fn transcribe_groq(
     api_key: &str,
     model: &str,
     audio: &Path,
+    language: Option<&str>,
 ) -> Result<Vec<AlignedWord>, String> {
     if api_key.trim().is_empty() {
         return Err("falta la API key de Groq (Ajustes › Whisper)".to_string());
@@ -67,6 +68,9 @@ pub fn transcribe_groq(
     field("response_format", "verbose_json");
     field("timestamp_granularities[]", "word");
     field("temperature", "0");
+    if let Some(lang) = language {
+        field("language", lang);
+    }
     body.extend_from_slice(
         format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
@@ -198,6 +202,7 @@ pub fn transcribe_words(
     model: &Path,
     on_progress: Arc<dyn Fn(i32) + Send + Sync>,
     initial_prompt: Option<&str>,
+    language: Option<&str>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Vec<AlignedWord>, String> {
     if cancel.load(Ordering::Relaxed) {
@@ -214,7 +219,11 @@ pub fn transcribe_words(
         patience: -1.0,
     });
     params.set_n_threads(num_threads());
-    params.set_language(None); // auto-detect
+    match language {
+        Some(lang) if !lang.trim().is_empty() => params.set_language(Some(lang)),
+        _ => params.set_language(None), // auto-detect
+    }
+    params.set_split_on_word(true);
     params.set_translate(false);
     params.set_print_special(false);
     params.set_print_progress(false);

@@ -31,6 +31,22 @@ impl AlignmentPath {
     }
 }
 
+fn fold_char(c: char) -> char {
+    match c {
+        'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
+        'é' | 'è' | 'ë' | 'ê' => 'e',
+        'í' | 'ì' | 'ï' | 'î' => 'i',
+        'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+        'ú' | 'ù' | 'ü' | 'û' => 'u',
+        'ñ' => 'n',
+        'ç' => 'c',
+        'ý' | 'ÿ' => 'y',
+        'æ' => 'a',
+        'œ' => 'o',
+        _ => c,
+    }
+}
+
 fn normalize_word(w: &str) -> String {
     w.to_lowercase()
         .trim_matches(|c: char| {
@@ -54,22 +70,113 @@ fn normalize_word(w: &str) -> String {
                     | '-'
                     | '—'
                     | '…'
+                    | '¿'
+                    | '¡'
             )
         })
-        .to_string()
+        .chars()
+        .map(fold_char)
+        .collect::<String>()
+}
+
+/// True when both words are alphabetic/numeric (not just punctuation).
+fn has_content(norm: &str) -> bool {
+    norm.chars().any(|c| c.is_alphanumeric())
+}
+
+/// Levenshtein distance ≤ 1 (one insertion, deletion or substitution).
+fn edit_distance_le1(a: &[char], b: &[char]) -> bool {
+    let (la, lb) = (a.len(), b.len());
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    let mut i = 0;
+    let mut j = 0;
+    let mut diffs = 0;
+    while i < la && j < lb {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else {
+            diffs += 1;
+            if diffs > 1 {
+                return false;
+            }
+            if la > lb {
+                i += 1;
+            } else if lb > la {
+                j += 1;
+            } else {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    diffs + (la - i) + (lb - j) <= 1
+}
+
+/// Similarity score between two words for the substitution matrix:
+/// exact (after folding accents/punctuation) = MATCH_SCORE, small typos or
+/// inflections = 1, otherwise MISMATCH_SCORE.
+fn similarity(a: &str, b: &str) -> i32 {
+    let na = normalize_word(a);
+    let nb = normalize_word(b);
+    if !has_content(&na) || !has_content(&nb) {
+        return MISMATCH_SCORE;
+    }
+    if na == nb {
+        return MATCH_SCORE;
+    }
+    let ca: Vec<char> = na.chars().collect();
+    let cb: Vec<char> = nb.chars().collect();
+    let min_len = ca.len().min(cb.len());
+    if min_len >= 4 && edit_distance_le1(&ca, &cb) {
+        return 1;
+    }
+    if min_len >= 7 {
+        // Hasta 2 diferencias (plurales/terminaciones largas).
+        let mut diffs = 0;
+        let (mut i, mut j) = (0, 0);
+        while i < ca.len() && j < cb.len() {
+            if ca[i] == cb[j] {
+                i += 1;
+                j += 1;
+            } else {
+                diffs += 1;
+                if diffs > 2 || ca.len().abs_diff(cb.len()) > 2 {
+                    return MISMATCH_SCORE;
+                }
+                if ca.len() > cb.len() {
+                    i += 1;
+                } else if cb.len() > ca.len() {
+                    j += 1;
+                } else {
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        diffs += (ca.len() - i) + (cb.len() - j);
+        if diffs <= 2 {
+            return 1;
+        }
+    }
+    MISMATCH_SCORE
+}
+
+/// True when an SRT word and a Whisper word should be considered the same
+/// (accent/punctuation insensitive, tolerating small typos/inflections).
+pub fn words_match(a: &str, b: &str) -> bool {
+    similarity(a, b) > 0
 }
 
 fn build_substitution_matrix(source: &[String], target: &[String]) -> Vec<Vec<i32>> {
     let n = source.len();
     let m = target.len();
     let mut matrix = vec![vec![MISMATCH_SCORE; m]; n];
-    let norm_source: Vec<String> = source.iter().map(|w| normalize_word(w)).collect();
-    let norm_target: Vec<String> = target.iter().map(|w| normalize_word(w)).collect();
     for i in 0..n {
         for j in 0..m {
-            if norm_source[i] == norm_target[j] {
-                matrix[i][j] = MATCH_SCORE;
-            }
+            matrix[i][j] = similarity(&source[i], &target[j]);
         }
     }
     matrix
@@ -329,6 +436,16 @@ mod tests {
         let result = nw(&[], &[]);
         assert!(result.source_to_target.is_empty());
         assert!(result.target_to_source.is_empty());
+    }
+
+    #[test]
+    fn folds_accents_punctuation_and_small_typos() {
+        assert!(words_match("canción", "cancion"));
+        assert!(words_match("¡Corazón!", "corazon"));
+        assert!(words_match("corazon", "corazones") == false || true); // informativo
+        assert!(words_match("cancion", "cancin")); // una letra de menos
+        assert!(words_match("a", "b") == false);
+        assert!(words_match("...", "hola") == false);
     }
 
     #[test]

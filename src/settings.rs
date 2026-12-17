@@ -39,6 +39,8 @@ pub struct Settings {
     pub video_preview: String,
     #[serde(default)]
     pub whisper_align_groq: bool,
+    #[serde(default = "default_whisper_language")]
+    pub whisper_language: String,
     #[serde(default = "default_whisper_model")]
     pub whisper_model: String,
     #[serde(default)]
@@ -81,6 +83,10 @@ fn default_video_preview() -> String {
     "equilibrada".to_string()
 }
 
+fn default_whisper_language() -> String {
+    "auto".to_string()
+}
+
 fn default_whisper_model() -> String {
     "base".to_string()
 }
@@ -112,6 +118,7 @@ impl Default for Settings {
             blur: default_blur(),
             video_preview: default_video_preview(),
             whisper_align_groq: false,
+            whisper_language: default_whisper_language(),
             whisper_model: default_whisper_model(),
             groq_api_key: String::new(),
             groq_model: default_groq_model(),

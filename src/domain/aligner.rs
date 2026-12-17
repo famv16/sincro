@@ -4,7 +4,7 @@
 
 use super::cue_timing::{CueSource, apply_cue_timing_policy};
 use super::interpolator::interpolate_gaps;
-use super::matcher::{GAP_SCORE, MATCH_SCORE, MISMATCH_SCORE, align_with_dedup};
+use super::matcher::{GAP_SCORE, MATCH_SCORE, MISMATCH_SCORE, align_with_dedup, words_match};
 use super::models::AlignedWord;
 use super::srt::{SrtCue, SrtFile};
 
@@ -49,19 +49,28 @@ pub fn align_srt_with_words(
         MISMATCH_SCORE,
         GAP_SCORE,
     );
-    let matched_words = path.matched_count();
-
+    // Un par diagonal puede ser una sustitución (palabras distintas): sólo
+    // cuenta como ancla si las palabras realmente coinciden (con acentos,
+    // puntuación o errores chicos tolerados); si no, se interpola el hueco.
     let aligned_target: Vec<Option<AlignedWord>> = path
         .source_to_target
         .iter()
-        .map(|&tgt_idx| {
-            if tgt_idx >= 0 && (tgt_idx as usize) < whisper_words.len() {
+        .enumerate()
+        .map(|(src_idx, &tgt_idx)| {
+            if tgt_idx >= 0
+                && (tgt_idx as usize) < whisper_words.len()
+                && words_match(
+                    &source_words[src_idx],
+                    &whisper_words[tgt_idx as usize].text,
+                )
+            {
                 Some(whisper_words[tgt_idx as usize].clone())
             } else {
                 None
             }
         })
         .collect();
+    let matched_words = aligned_target.iter().filter(|w| w.is_some()).count();
 
     let interpolated = interpolate_gaps(&source_words, &aligned_target)?;
     let missed_words = interpolated.iter().filter(|w| w.confidence == 0.0).count();
@@ -156,6 +165,37 @@ mod tests {
         assert_eq!(stats.missed_words, 2);
         assert_eq!(aligned.cues[0].start_ms, 1000);
         assert!(aligned.cues[1].start_ms >= aligned.cues[0].end_ms + 50);
+    }
+
+    #[test]
+    fn accents_and_punctuation_still_anchor_words() {
+        let srt_accented = SrtFile {
+            cues: vec![SrtCue::new(1, 0, 1000, "¡Canción del corazón!")],
+            path: None,
+        };
+        let whisper = vec![
+            word("cancion", 1.0, 1.3),
+            word("del", 1.4, 1.5),
+            word("corazon", 1.6, 2.0),
+        ];
+        let (aligned, stats) = align_srt_with_words(&srt_accented, &whisper).unwrap();
+        assert_eq!(stats.matched_words, 3);
+        assert_eq!(stats.missed_words, 0);
+        assert_eq!(aligned.cues[0].start_ms, 1000);
+    }
+
+    #[test]
+    fn mismatched_diagonal_is_not_used_as_anchor() {
+        let srt_one = SrtFile {
+            cues: vec![SrtCue::new(1, 5000, 8000, "hola mundo")],
+            path: None,
+        };
+        let whisper = vec![word("hola", 1.0, 1.5), word("planeta", 12.0, 12.5)];
+        let (aligned, stats) = align_srt_with_words(&srt_one, &whisper).unwrap();
+        // "mundo" no coincide con "planeta": no debe anclarse a los 12 s.
+        assert_eq!(stats.matched_words, 1);
+        assert_eq!(stats.missed_words, 1);
+        assert!(aligned.cues[0].end_ms < 11000);
     }
 
     #[test]

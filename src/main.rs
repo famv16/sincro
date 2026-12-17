@@ -1220,6 +1220,39 @@ fn run_demucs_cancellable(
     }
 }
 
+fn whisper_language_iso(setting: &str) -> Option<&'static str> {
+    match setting {
+        "es" => Some("es"),
+        "en" => Some("en"),
+        "pt" => Some("pt"),
+        _ => None,
+    }
+}
+
+fn whisper_language_label(setting: &str) -> &'static str {
+    match setting {
+        "es" => "Español (es)",
+        "en" => "Inglés (en)",
+        "pt" => "Portugués (pt)",
+        _ => "Automático",
+    }
+}
+
+/// Primeras palabras del SRT como pista para Whisper (máx ~600 chars).
+fn srt_prompt_guide(srt: &SrtFile) -> String {
+    let mut out = String::new();
+    for word in srt.cues.iter().flat_map(|c| c.text.split_whitespace()) {
+        if out.len() + word.len() + 1 > 600 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
 fn peaks_cache_path(audio: &Path) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2940,7 +2973,35 @@ impl App {
             .color(muted()),
         );
         ui.add_space(10.0);
+        ui.add_space(8.0);
+        field_label(ui, "IDIOMA DEL AUDIO (WHISPER LOCAL Y GROQ)");
+        egui::ComboBox::from_id_salt("whisper-language")
+            .selected_text(
+                RichText::new(whisper_language_label(&self.settings.whisper_language))
+                    .size(12.5)
+                    .color(text()),
+            )
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for id in ["auto", "es", "en", "pt"] {
+                    if ui
+                        .selectable_label(
+                            self.settings.whisper_language == id,
+                            whisper_language_label(id),
+                        )
+                        .clicked()
+                    {
+                        self.settings.whisper_language = id.to_string();
+                    }
+                }
+            });
         ui.add_space(4.0);
+        ui.label(
+            RichText::new("Elegir el idioma ayuda a Whisper (local y Groq) a no confundirse con música o ruido.")
+                .size(10.5)
+                .color(dim()),
+        );
+        ui.add_space(8.0);
         ui.label(
             RichText::new("Hacé clic en un modelo para ver sus detalles y cómo usarlo, sin descargarlo.")
                 .size(10.5)
@@ -5112,6 +5173,7 @@ impl App {
         };
         let cloud_key = self.settings.groq_api_key.clone();
         let cloud_model = self.settings.groq_model.clone();
+        let lang_setting = self.settings.whisper_language.clone();
         let model = self.whisper_model();
         let separate = self.separate_vocals && self.has_demucs && !cloud;
         let demucs_cmd = self.demucs_cmd.clone();
@@ -5157,9 +5219,10 @@ impl App {
                 let _ = tx_send.send(Msg::Progress(p, s.to_string()));
             };
             let result: Result<SrtFile, String> = (|| {
+                let language = whisper_language_iso(&lang_setting);
                 if cloud {
                     send(0.15, "Subiendo el audio a Groq…");
-                    let words = transcribe_groq(&cloud_key, &cloud_model, &audio)?;
+                    let words = transcribe_groq(&cloud_key, &cloud_model, &audio, language)?;
                     send(0.8, "Armando subtítulos…");
                     return if let Some(text) = lyrics {
                         srt_gen::align_lyrics(&text, &words, 0.0).map(|(srt, _)| srt)
@@ -5215,6 +5278,7 @@ impl App {
                         }
                     }),
                     lyrics.as_deref(),
+                    language,
                     cancel_thread.clone(),
                 )?;
                 if let Some(text) = lyrics {
@@ -5245,6 +5309,8 @@ impl App {
             && !self.settings.groq_api_key.trim().is_empty();
         let groq_key = self.settings.groq_api_key.clone();
         let groq_model = self.settings.groq_model.clone();
+        let lang_setting = self.settings.whisper_language.clone();
+        let guide = srt_prompt_guide(&srt);
         if !cloud_align && sincro::whisper::installed_model_bytes(&model).is_none() {
             self.inline_model_download = Some(model.clone());
             let has_notice = self
@@ -5286,9 +5352,10 @@ impl App {
                 let _ = tx_send.send(Msg::Progress(p, s.to_string()));
             };
             let result = (|| -> Result<(SrtFile, AlignStats), String> {
+                let language = whisper_language_iso(&lang_setting);
                 if cloud_align {
                     send(0.10, "Subiendo el audio a Groq…");
-                    let words = transcribe_groq(&groq_key, &groq_model, &audio)?;
+                    let words = transcribe_groq(&groq_key, &groq_model, &audio, language)?;
                     if cancel_thread.load(Ordering::Relaxed) {
                         return Err("Cancelado".to_string());
                     }
@@ -5340,7 +5407,8 @@ impl App {
                                 .send(Msg::Progress(p, "Transcribiendo con Whisper…".to_string()));
                         }
                     }),
-                    None,
+                    Some(&guide),
+                    language,
                     cancel_thread.clone(),
                 )?;
                 if whisper_words.is_empty() {
@@ -5348,12 +5416,15 @@ impl App {
                         0.64,
                         "Transcripción vacía — reintentando guiado por el texto del SRT…",
                     );
-                    let lyrics = srt
-                        .cues
-                        .iter()
-                        .map(|c| c.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let retry_guide = if guide.is_empty() {
+                        srt.cues
+                            .iter()
+                            .map(|c| c.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        guide.clone()
+                    };
                     whisper_words = transcribe_words(
                         &samples,
                         &model_path,
@@ -5365,7 +5436,8 @@ impl App {
                                     tx.send(Msg::Progress(p, "Alineamiento guiado…".to_string()));
                             }
                         }),
-                        Some(&lyrics),
+                        Some(&retry_guide),
+                        language,
                         cancel_thread.clone(),
                     )?;
                 }
@@ -6063,12 +6135,26 @@ impl App {
                                 );
                             }
                             self.warnings = srt.validate();
-                            self.status = format!(
-                                "Alineado: {} palabras, {} interpoladas ({} cues)",
-                                stats.total_words,
-                                stats.missed_words,
-                                srt.cues.len()
-                            );
+                            let matched = stats
+                                .total_words
+                                .saturating_sub(stats.missed_words);
+                            let pct = if stats.total_words > 0 {
+                                (matched as f32 / stats.total_words as f32 * 100.0).round() as i32
+                            } else {
+                                100
+                            };
+                            self.status = if pct < 60 {
+                                format!(
+                                    "Alineado con poca coincidencia ({pct}%): probá activar «Separar voz (Demucs)», un modelo Whisper más grande o el idioma del audio en Configuración › Whisper"
+                                )
+                            } else {
+                                format!(
+                                    "Alineado: {pct}% de coincidencia ({} palabras, {} interpoladas, {} cues)",
+                                    stats.total_words,
+                                    stats.missed_words,
+                                    srt.cues.len()
+                                )
+                            };
                             self.srt = Some(srt);
                             self.stats = Some(stats);
                             self.save_project_now();
@@ -9274,6 +9360,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             }
         }),
         None,
+        None,
         Arc::new(AtomicBool::new(false)),
     )?;
     eprintln!("whisper devolvió {} palabras", words.len());
@@ -9435,6 +9522,29 @@ mod tests {
             download_notice_detail("Transcribiendo con Whisper…"),
             "Transcribiendo con Whisper…"
         );
+    }
+
+    #[test]
+    fn whisper_language_filters_map_to_iso() {
+        assert_eq!(whisper_language_iso("es"), Some("es"));
+        assert_eq!(whisper_language_iso("en"), Some("en"));
+        assert_eq!(whisper_language_iso("pt"), Some("pt"));
+        assert_eq!(whisper_language_iso("auto"), None);
+        assert_eq!(whisper_language_iso(""), None);
+    }
+
+    #[test]
+    fn alignment_guide_takes_initial_words_and_caps_length() {
+        let srt = SrtFile {
+            cues: (0..80)
+                .map(|i| SrtCue::new(i + 1, (i as i64) * 1000, (i as i64) * 1000 + 900, "palabra larga de prueba"))
+                .collect(),
+            path: None,
+        };
+        let guide = srt_prompt_guide(&srt);
+        assert!(guide.starts_with("palabra larga"));
+        assert!(guide.len() <= 640);
+        assert!(guide.split_whitespace().count() >= 20);
     }
 
     #[test]
