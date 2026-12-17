@@ -1104,6 +1104,75 @@ fn dashed_rect(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
     seg(rect.left_bottom(), rect.left_top());
 }
 
+fn paint_transfer_arrow(painter: &egui::Painter, center: egui::Pos2, up: bool, color: Color32) {
+    let stroke = Stroke::new(1.9, color);
+    let dir = if up { -1.0 } else { 1.0 };
+    let stem_top = egui::pos2(center.x, center.y + dir * 5.5);
+    let stem_bottom = egui::pos2(center.x, center.y - dir * 5.5);
+    painter.line_segment([stem_bottom, stem_top], stroke);
+    let wing = 4.2;
+    painter.line_segment(
+        [
+            egui::pos2(center.x - wing, center.y + dir * 1.3),
+            stem_top,
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(center.x + wing, center.y + dir * 1.3),
+            stem_top,
+        ],
+        stroke,
+    );
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1_048_576 {
+        format!("{:.0} KB", bytes as f32 / 1024.0)
+    } else if bytes < 1_073_741_824 {
+        format!("{:.1} MB", bytes as f32 / 1_048_576.0)
+    } else {
+        format!("{:.2} GB", bytes as f32 / 1_073_741_824.0)
+    }
+}
+
+/// Recorta `text` con «…» para que entre en `max_w` con la fuente dada.
+fn fit_text(painter: &egui::Painter, text: &str, font: FontId, max_w: f32) -> String {
+    let width = |s: &str| {
+        painter
+            .layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    };
+    if width(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cand: String = chars[..mid].iter().collect::<String>() + "…";
+        if width(&cand) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        "…".to_string()
+    } else {
+        chars[..lo.min(chars.len().saturating_sub(1))]
+            .iter()
+            .collect::<String>()
+            + "…"
+    }
+}
+
+
 fn cue_colors(cue: &CueView) -> (Color32, Color32, Color32) {
     if cue.end <= cue.start {
         (
@@ -6396,22 +6465,23 @@ impl eframe::App for App {
                     });
                     ui.add_space(10.0);
                     let drag_count = ctx.input(|i| i.raw.hovered_files.len());
+                    let dragging = drag_count > 0;
+                    let has_any = self.new_srt.is_some() || self.new_media.is_some();
                     let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 214.0),
+                        egui::vec2(ui.available_width(), 200.0),
                         Sense::click(),
                     );
-                    let dragging = drag_count > 0;
                     let hovered = resp.hovered();
                     if hovered {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     let painter = ui.painter_at(rect);
                     let zone_fill = if dragging {
-                        Color32::from_rgba_unmultiplied(124, 108, 246, 54)
+                        Color32::from_rgba_unmultiplied(124, 108, 246, 60)
                     } else if hovered {
                         Color32::from_rgba_unmultiplied(124, 108, 246, 38)
                     } else {
-                        Color32::from_rgba_unmultiplied(124, 108, 246, 24)
+                        Color32::from_rgba_unmultiplied(124, 108, 246, 22)
                     };
                     painter.rect_filled(rect, CornerRadius::same(18), zone_fill);
                     if dragging {
@@ -6432,191 +6502,226 @@ impl eframe::App for App {
                             },
                         );
                     }
-                    let icon_rect = egui::Rect::from_center_size(
-                        egui::pos2(rect.center().x, rect.top() + 36.0),
-                        egui::vec2(42.0, 42.0),
-                    );
-                    painter.rect_filled(icon_rect, CornerRadius::same(13), accent());
-                    painter.text(
-                        icon_rect.center(),
-                        Align2::CENTER_CENTER,
-                        if dragging { "⬇" } else { "⬆" },
-                        FontId::proportional(16.0),
-                        Color32::WHITE,
-                    );
-                    painter.text(
-                        egui::pos2(rect.center().x, rect.top() + 70.0),
-                        Align2::CENTER_CENTER,
-                        if dragging {
-                            "Soltá los archivos acá"
-                        } else {
-                            "Arrastrá acá tu SRT y tu audio o video"
-                        },
-                        bold(14.0),
-                        text(),
-                    );
-                    let sub = if dragging {
-                        format!("{drag_count} archivo(s) listo(s) para soltar")
+                    let mut zone_child_clicked = false;
+                    let mut remove: Option<u8> = None;
+                    if dragging {
+                        let icon_rect = egui::Rect::from_center_size(
+                            egui::pos2(rect.center().x, rect.top() + 62.0),
+                            egui::vec2(46.0, 46.0),
+                        );
+                        painter.rect_filled(icon_rect, CornerRadius::same(14), accent());
+                        paint_transfer_arrow(&painter, icon_rect.center(), false, Color32::WHITE);
+                        painter.text(
+                            egui::pos2(rect.center().x, rect.top() + 106.0),
+                            Align2::CENTER_CENTER,
+                            "Soltá los archivos acá",
+                            bold(14.5),
+                            text(),
+                        );
+                        painter.text(
+                            egui::pos2(rect.center().x, rect.top() + 127.0),
+                            Align2::CENTER_CENTER,
+                            format!("{drag_count} archivo(s) listo(s) para soltar"),
+                            FontId::proportional(11.0),
+                            dim(),
+                        );
+                        painter.text(
+                            egui::pos2(rect.center().x, rect.bottom() - 18.0),
+                            Align2::CENTER_CENTER,
+                            "Se reemplazan los que ya tengas elegidos",
+                            FontId::proportional(9.5),
+                            dim(),
+                        );
+                    } else if !has_any {
+                        let icon_rect = egui::Rect::from_center_size(
+                            egui::pos2(rect.center().x, rect.top() + 52.0),
+                            egui::vec2(46.0, 46.0),
+                        );
+                        painter.rect_filled(icon_rect, CornerRadius::same(14), accent());
+                        paint_transfer_arrow(&painter, icon_rect.center(), true, Color32::WHITE);
+                        painter.text(
+                            egui::pos2(rect.center().x, rect.top() + 96.0),
+                            Align2::CENTER_CENTER,
+                            "Arrastrá acá tus archivos",
+                            bold(14.5),
+                            text(),
+                        );
+                        painter.text(
+                            egui::pos2(rect.center().x, rect.top() + 117.0),
+                            Align2::CENTER_CENTER,
+                            "o hacé clic acá para elegir el SRT y el audio o video juntos",
+                            FontId::proportional(11.0),
+                            dim(),
+                        );
+                        painter.text(
+                            egui::pos2(rect.center().x, rect.bottom() - 18.0),
+                            Align2::CENTER_CENTER,
+                            "SRT · MP4 · MKV · WEBM · MOV · MP3 · WAV · FLAC · OGG · M4A",
+                            FontId::proportional(9.5),
+                            dim(),
+                        );
                     } else {
-                        "o hacé clic acá y elegilos juntos — o tocá un recuadro para elegir sólo ese"
-                            .to_string()
-                    };
-                    painter.text(
-                        egui::pos2(rect.center().x, rect.top() + 89.0),
-                        Align2::CENTER_CENTER,
-                        sub,
-                        FontId::proportional(11.0),
-                        dim(),
-                    );
-                    let slot_y = rect.top() + 106.0;
-                    let slot_h = 40.0;
-                    let slot_w = (rect.width() - 48.0) / 2.0;
-                    let mut slot_clicked = false;
-                    for (i, path) in [self.new_srt.clone(), self.new_media.clone()]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let x = rect.left() + 12.0 + i as f32 * (slot_w + 24.0);
-                        let srect = egui::Rect::from_min_size(
-                            egui::pos2(x, slot_y),
-                            egui::vec2(slot_w, slot_h),
+                        painter.text(
+                            egui::pos2(rect.left() + 16.0, rect.top() + 20.0),
+                            Align2::LEFT_CENTER,
+                            "ARCHIVOS ELEGIDOS",
+                            bold(9.0),
+                            dim(),
                         );
-                        let filled = path.is_some();
-                        let ext = path
-                            .as_ref()
-                            .and_then(|p| p.extension())
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.to_uppercase())
-                            .unwrap_or_else(|| {
-                                if i == 0 {
-                                    "SRT".to_string()
-                                } else {
-                                    "MEDIA".to_string()
-                                }
-                            });
-                        let slot_resp = ui.interact(
-                            srect,
-                            egui::Id::unique(("newp_slot", i)),
-                            Sense::click(),
-                        );
-                        if slot_resp.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        painter.rect_filled(
-                            srect,
-                            CornerRadius::same(11),
-                            if slot_resp.hovered() {
-                                Color32::from_rgb(23, 28, 46)
-                            } else {
-                                Color32::from_rgb(16, 20, 32)
-                            },
-                        );
-                        if filled {
+                        let pad = 14.0;
+                        let gap = 12.0;
+                        let card_w = (rect.width() - pad * 2.0 - gap) / 2.0;
+                        let card_h = 62.0;
+                        let card_y = rect.top() + 34.0;
+                        let items: [(u8, Option<PathBuf>); 2] = [
+                            (0, self.new_srt.clone()),
+                            (1, self.new_media.clone()),
+                        ];
+                        let mut placed = 0usize;
+                        for (i, path) in items {
+                            let Some(path) = path else { continue };
+                            let x = rect.left() + pad + placed as f32 * (card_w + gap);
+                            placed += 1;
+                            let crect = egui::Rect::from_min_size(
+                                egui::pos2(x, card_y),
+                                egui::vec2(card_w, card_h),
+                            );
+                            painter.rect_filled(
+                                crect,
+                                CornerRadius::same(12),
+                                glass(transparent, 20, 25, 42, 225),
+                            );
                             painter.rect_stroke(
-                                srect,
-                                CornerRadius::same(11),
+                                crect,
+                                CornerRadius::same(12),
                                 Stroke::new(
-                                    1.5,
+                                    1.2,
                                     Color32::from_rgba_unmultiplied(92, 242, 184, 120),
                                 ),
                                 egui::StrokeKind::Inside,
                             );
-                        } else {
-                            dashed_rect(
-                                &painter,
-                                srect,
-                                if slot_resp.hovered() {
-                                    Color32::from_rgba_unmultiplied(147, 133, 255, 190)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 46)
-                                },
+                            let (tag, tag_col) = if i == 0 {
+                                ("SRT".to_string(), accent())
+                            } else {
+                                (
+                                    path.extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.to_uppercase())
+                                        .unwrap_or_else(|| "MEDIA".to_string()),
+                                    OK,
+                                )
+                            };
+                            let badge = egui::Rect::from_min_size(
+                                egui::pos2(crect.left() + 10.0, crect.center().y - 15.0),
+                                egui::vec2(40.0, 30.0),
                             );
-                        }
-                        let badge = egui::Rect::from_min_size(
-                            egui::pos2(srect.left() + 10.0, srect.center().y - 9.0),
-                            egui::vec2(34.0, 18.0),
-                        );
-                        painter.rect_filled(
-                            badge,
-                            CornerRadius::same(6),
-                            glass(transparent, 22, 27, 42, 240),
-                        );
-                        painter.text(
-                            badge.center(),
-                            Align2::CENTER_CENTER,
-                            &ext,
-                            FontId::monospace(8.5),
-                            muted(),
-                        );
-                        let name = path
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(if i == 0 { "el SRT" } else { "el audio o video" })
-                            .to_string();
-                        let clipped = painter.with_clip_rect(srect.shrink(4.0));
-                        clipped.text(
-                            egui::pos2(srect.left() + 52.0, srect.center().y),
-                            Align2::LEFT_CENTER,
-                            name,
-                            FontId::proportional(11.5),
-                            if filled { text() } else { dim() },
-                        );
-                        let mut cleared = false;
-                        if filled {
+                            painter.rect_filled(
+                                badge,
+                                CornerRadius::same(9),
+                                Color32::from_rgba_unmultiplied(
+                                    tag_col.r(),
+                                    tag_col.g(),
+                                    tag_col.b(),
+                                    40,
+                                ),
+                            );
+                            painter.text(
+                                badge.center(),
+                                Align2::CENTER_CENTER,
+                                &tag,
+                                bold(8.5),
+                                tag_col,
+                            );
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("archivo");
+                            let size = std::fs::metadata(&path)
+                                .map(|m| format_file_size(m.len()))
+                                .unwrap_or_default();
                             let clear_rect = egui::Rect::from_center_size(
-                                egui::pos2(srect.right() - 16.0, srect.center().y),
-                                egui::vec2(20.0, 20.0),
+                                egui::pos2(crect.right() - 16.0, crect.center().y),
+                                egui::vec2(22.0, 22.0),
                             );
+                            let text_x = badge.right() + 10.0;
+                            let max_w = (clear_rect.left() - 6.0 - text_x).max(24.0);
+                            let fitted = fit_text(&painter, name, bold(11.5), max_w);
+                            painter.text(
+                                egui::pos2(text_x, crect.center().y - 8.0),
+                                Align2::LEFT_CENTER,
+                                fitted,
+                                bold(11.5),
+                                text(),
+                            );
+                            if !size.is_empty() {
+                                painter.text(
+                                    egui::pos2(text_x, crect.center().y + 9.0),
+                                    Align2::LEFT_CENTER,
+                                    size,
+                                    FontId::proportional(10.0),
+                                    dim(),
+                                );
+                            }
                             let clear_resp = ui.interact(
                                 clear_rect,
                                 egui::Id::unique(("newp_clear", i)),
                                 Sense::click(),
                             );
-                            if clear_resp.hovered() {
-                                painter.circle_filled(clear_rect.center(), 9.0, hover_overlay(28));
-                            }
                             let cc = clear_rect.center();
+                            if clear_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                painter.circle_filled(cc, 10.0, hover_overlay(28));
+                            }
                             let col = if clear_resp.hovered() { text() } else { muted() };
                             let cs = Stroke::new(1.4, col);
                             painter.line_segment(
-                                [
-                                    egui::pos2(cc.x - 3.5, cc.y - 3.5),
-                                    egui::pos2(cc.x + 3.5, cc.y + 3.5),
-                                ],
+                                [egui::pos2(cc.x - 3.5, cc.y - 3.5), egui::pos2(cc.x + 3.5, cc.y + 3.5)],
                                 cs,
                             );
                             painter.line_segment(
-                                [
-                                    egui::pos2(cc.x + 3.5, cc.y - 3.5),
-                                    egui::pos2(cc.x - 3.5, cc.y + 3.5),
-                                ],
+                                [egui::pos2(cc.x + 3.5, cc.y - 3.5), egui::pos2(cc.x - 3.5, cc.y + 3.5)],
                                 cs,
                             );
                             if clear_resp.clicked() {
-                                cleared = true;
-                                slot_clicked = true;
-                                if i == 0 {
-                                    self.new_srt = None;
-                                } else {
-                                    self.new_media = None;
-                                }
+                                remove = Some(i);
+                                zone_child_clicked = true;
                             }
                         }
-                        if !cleared && slot_resp.clicked() {
-                            slot_clicked = true;
-                            self.new_pick = Some(i as u8);
-                            pick = true;
+                        if let Some(i) = remove {
+                            if i == 0 {
+                                self.new_srt = None;
+                            } else {
+                                self.new_media = None;
+                            }
                         }
+                        let both = self.new_srt.is_some() && self.new_media.is_some();
+                        let hint = match (self.new_srt.is_some(), self.new_media.is_some()) {
+                            (true, true) => {
+                                "Listo: SRT y audio o video cargados — soltá otros archivos para reemplazarlos"
+                                    .to_string()
+                            }
+                            (false, true) => "Falta el SRT — hacé clic acá para agregarlo".to_string(),
+                            (true, false) => {
+                                "Falta el audio o video — hacé clic acá para agregarlo".to_string()
+                            }
+                            _ => String::new(),
+                        };
+                        painter.text(
+                            egui::pos2(rect.center().x, rect.top() + 122.0),
+                            Align2::CENTER_CENTER,
+                            hint,
+                            FontId::proportional(11.0),
+                            if both { OK } else { dim() },
+                        );
+                        painter.text(
+                            egui::pos2(rect.center().x, rect.bottom() - 18.0),
+                            Align2::CENTER_CENTER,
+                            "SRT · MP4 · MKV · WEBM · MOV · MP3 · WAV · FLAC · OGG · M4A",
+                            FontId::proportional(9.5),
+                            dim(),
+                        );
                     }
-                    painter.text(
-                        egui::pos2(rect.center().x, rect.bottom() - 15.0),
-                        Align2::CENTER_CENTER,
-                        "SRT · MP4 · MKV · WEBM · MOV · MP3 · WAV · FLAC · OGG · M4A",
-                        FontId::proportional(9.5),
-                        dim(),
-                    );
-                    if resp.clicked() && !slot_clicked {
+                    if resp.clicked() && !zone_child_clicked {
                         self.new_pick = None;
                         pick = true;
                     }
@@ -6634,7 +6739,7 @@ impl eframe::App for App {
                         ui.add_enabled_ui(can_whisper, |ui| {
                             if ghost_button(ui, "🎙 SRT con Whisper")
                                 .on_hover_text(
-                                    "Transcribe el audio/video y completa el recuadro SRT (gratis, local).",
+                                    "Transcribe el audio/video y completa el SRT del proyecto (gratis, local).",
                                 )
                                 .clicked()
                                 && let Some(a) = self.new_media.clone()
@@ -6802,7 +6907,7 @@ impl eframe::App for App {
                         ),
                         None => ui.label(
                             RichText::new(
-                                "Para activar esto falta el audio/video: elegilo en «Nuevo proyecto» (recuadro MEDIA) o abrí un proyecto con su audio.",
+                                "Para activar esto falta el audio/video: elegilo en «Nuevo proyecto» o abrí un proyecto con su audio.",
                             )
                             .size(11.0)
                             .color(WARN),
