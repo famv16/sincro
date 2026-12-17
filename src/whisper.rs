@@ -11,6 +11,96 @@ use crate::domain::models::AlignedWord;
 /// Default model ("base", multilingual, ~148 MB).
 pub const DEFAULT_MODEL: &str = "base";
 
+/// Local models offered in the UI with their approximate download size.
+pub const MODEL_OPTIONS: &[(&str, &str)] = &[
+    ("tiny", "~75 MB · el más rápido"),
+    ("base", "~148 MB · equilibrado"),
+    ("small", "~488 MB · mejor texto"),
+    ("medium", "~1.5 GB · el más preciso (lento)"),
+];
+
+/// Transcribe with Whisper in the cloud (Groq free tier) requesting word
+/// timestamps. Returns `AlignedWord`s in the same shape as the local model.
+pub fn transcribe_groq(
+    api_key: &str,
+    model: &str,
+    audio: &Path,
+) -> Result<Vec<AlignedWord>, String> {
+    if api_key.trim().is_empty() {
+        return Err("falta la API key de Groq (Ajustes › Whisper)".to_string());
+    }
+    let bytes = std::fs::read(audio).map_err(|e| format!("no se pudo leer el audio: {e}"))?;
+    if bytes.len() > 24 * 1024 * 1024 {
+        return Err(
+            "el audio supera los 24 MB que acepta Groq: usá Whisper local o un audio más corto"
+                .to_string(),
+        );
+    }
+    let filename = audio
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("audio.mp3");
+    let model = if model.trim().is_empty() {
+        "whisper-large-v3-turbo"
+    } else {
+        model.trim()
+    };
+    let boundary = format!("----sincro{}", std::process::id());
+    let mut body: Vec<u8> = Vec::new();
+    let mut field = |name: &str, val: &str| {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n"
+            )
+            .as_bytes(),
+        );
+    };
+    field("model", model);
+    field("response_format", "verbose_json");
+    field("timestamp_granularities[]", "word");
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let mut response = ureq::post("https://api.groq.com/openai/v1/audio/transcriptions")
+        .header("Authorization", &format!("Bearer {}", api_key.trim()))
+        .header(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        )
+        .send(&body[..])
+        .map_err(|e| format!("Groq no respondió: {e}"))?;
+    let value: serde_json::Value = response
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("respuesta inválida de Groq: {e}"))?;
+    let mut words = Vec::new();
+    if let Some(arr) = value.get("words").and_then(|w| w.as_array()) {
+        for w in arr {
+            let text = w
+                .get("word")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let start = w.get("start").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let end = w.get("end").and_then(|v| v.as_f64()).unwrap_or(start);
+            words.push(AlignedWord::new(text, start, end, 0.9));
+        }
+    }
+    if words.is_empty() {
+        return Err("Groq no devolvió timestamps por palabra".to_string());
+    }
+    Ok(words)
+}
+
 /// Directory where ggml model files are stored.
 pub fn models_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")

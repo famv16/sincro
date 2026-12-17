@@ -35,6 +35,12 @@ pub struct Settings {
     pub glow_borders: bool,
     #[serde(default = "default_blur")]
     pub blur: f32,
+    #[serde(default = "default_whisper_model")]
+    pub whisper_model: String,
+    #[serde(default)]
+    pub groq_api_key: String,
+    #[serde(default = "default_groq_model")]
+    pub groq_model: String,
     #[serde(default)]
     pub extra_api_url: String,
     #[serde(default)]
@@ -67,6 +73,14 @@ fn default_blur() -> f32 {
     18.0
 }
 
+fn default_whisper_model() -> String {
+    "base".to_string()
+}
+
+fn default_groq_model() -> String {
+    "whisper-large-v3-turbo".to_string()
+}
+
 fn default_model() -> String {
     "gemini-2.5-flash".to_string()
 }
@@ -88,6 +102,9 @@ impl Default for Settings {
             radius: default_radius(),
             glow_borders: true,
             blur: default_blur(),
+            whisper_model: default_whisper_model(),
+            groq_api_key: String::new(),
+            groq_model: default_groq_model(),
             extra_api_url: String::new(),
             extra_api_key: String::new(),
             extra_model: String::new(),

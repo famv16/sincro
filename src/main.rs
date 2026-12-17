@@ -24,7 +24,9 @@ use sincro::projects::{
     self, Project, delete_project, format_modified, format_relative, list_projects, load_project_srt,
 };
 use sincro::settings::{Settings, load_settings, save_settings};
-use sincro::whisper::{DEFAULT_MODEL, ensure_model, transcribe_words};
+use sincro::whisper::{
+    DEFAULT_MODEL, MODEL_OPTIONS, ensure_model, transcribe_groq, transcribe_words,
+};
 
 const WARN: Color32 = Color32::from_rgb(251, 191, 36);
 const OK: Color32 = Color32::from_rgb(92, 242, 184);
@@ -1821,25 +1823,36 @@ impl App {
         );
     }
 
-    fn settings_section_whisper(&mut self, ui: &mut egui::Ui, transparent: bool) {
+    fn settings_section_whisper(&mut self, ui: &mut egui::Ui, _transparent: bool) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Modelo").size(12.0).color(muted()));
             ui.add_space(8.0);
-            egui::Frame::new()
-                .fill(glass(transparent, 16, 20, 34, 200))
-                .stroke(Stroke::new(1.0, border()))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(12, 7))
-                .show(ui, |ui| {
-                    let model = std::env::var("SINCRO_MODEL")
-                        .unwrap_or_else(|_| DEFAULT_MODEL.to_string());
-                    ui.label(
-                        RichText::new(format!("{model} · se descarga si falta"))
-                            .size(12.0)
-                            .color(text()),
-                    );
+            let current = if self.settings.whisper_model.trim().is_empty() {
+                DEFAULT_MODEL.to_string()
+            } else {
+                self.settings.whisper_model.clone()
+            };
+            egui::ComboBox::from_id_salt("whisper-model-setting")
+                .selected_text(current.clone())
+                .show_ui(ui, |ui| {
+                    for (id, desc) in MODEL_OPTIONS {
+                        if ui
+                            .selectable_label(
+                                self.settings.whisper_model == *id,
+                                format!("{id} · {desc}"),
+                            )
+                            .clicked()
+                        {
+                            self.settings.whisper_model = (*id).to_string();
+                        }
+                    }
                 });
         });
+        ui.label(
+            RichText::new("Se descarga solo la primera vez (Whisper local, gratis).")
+                .size(10.5)
+                .color(dim()),
+        );
         ui.add_space(10.0);
         let mut enabled_click = false;
         ui.horizontal(|ui| {
@@ -1861,6 +1874,25 @@ impl App {
                     .color(dim()),
             );
         }
+        ui.add_space(12.0);
+        field_label(ui, "NUBE GRATIS — GROQ (OPCIONAL)");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.settings.groq_api_key)
+                .password(true)
+                .desired_width(f32::INFINITY)
+                .hint_text("API key de Groq (gratis en console.groq.com)"),
+        );
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.settings.groq_model)
+                .desired_width(f32::INFINITY)
+                .hint_text("whisper-large-v3-turbo"),
+        );
+        ui.label(
+            RichText::new("Whisper large en la nube: mejor texto y sin CPU (sube el audio, gratis).")
+                .size(10.5)
+                .color(dim()),
+        );
     }
 
     fn settings_section_gemini(&mut self, ui: &mut egui::Ui, transparent: bool) {
@@ -3253,17 +3285,32 @@ impl App {
 
     /// Genera un SRT gratis con Whisper local; si `lyrics` viene, alinea esa
     /// letra (una línea por subtítulo) a los tiempos detectados en el audio.
-    fn start_local_srt(&mut self, audio: PathBuf, lyrics: Option<String>) {
+    fn whisper_model(&self) -> String {
+        std::env::var("SINCRO_MODEL").unwrap_or_else(|_| {
+            let m = self.settings.whisper_model.trim();
+            if m.is_empty() {
+                DEFAULT_MODEL.to_string()
+            } else {
+                m.to_string()
+            }
+        })
+    }
+
+    fn start_local_srt(&mut self, audio: PathBuf, lyrics: Option<String>, cloud: bool) {
         let (tx, rx) = channel::<Msg>();
         self.rx = Some(rx);
         self.progress = 0.0;
-        self.stage = if lyrics.is_some() {
+        self.stage = if cloud {
+            "Transcribiendo con Whisper en la nube (Groq)…".to_string()
+        } else if lyrics.is_some() {
             "Alineando la letra con Whisper…".to_string()
         } else {
             "Transcribiendo con Whisper (local)…".to_string()
         };
-        let model = std::env::var("SINCRO_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
-        let separate = self.separate_vocals && self.has_demucs;
+        let cloud_key = self.settings.groq_api_key.clone();
+        let cloud_model = self.settings.groq_model.clone();
+        let model = self.whisper_model();
+        let separate = self.separate_vocals && self.has_demucs && !cloud;
         std::thread::spawn(move || {
             let tx_progress = tx.clone();
             let tx_send = tx.clone();
@@ -3272,6 +3319,16 @@ impl App {
                 let _ = tx_send.send(Msg::Progress(p, s.to_string()));
             };
             let result: Result<SrtFile, String> = (|| {
+                if cloud {
+                    send(0.15, "Subiendo el audio a Groq…");
+                    let words = transcribe_groq(&cloud_key, &cloud_model, &audio)?;
+                    send(0.8, "Armando subtítulos…");
+                    return if let Some(text) = lyrics {
+                        srt_gen::align_lyrics(&text, &words, 0.0).map(|(srt, _)| srt)
+                    } else {
+                        srt_gen::srt_from_words(&words)
+                    };
+                }
                 let samples = if separate {
                     send(0.04, "Separando voz con Demucs…");
                     let out_dir =
@@ -3345,7 +3402,7 @@ impl App {
         self.stage = "Decodificando audio…".to_string();
         self.stats = None;
 
-        let model = std::env::var("SINCRO_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+        let model = self.whisper_model();
         let separate = self.separate_vocals && self.has_demucs;
         std::thread::spawn(move || {
             let tx_progress = tx.clone();
@@ -5683,15 +5740,23 @@ impl eframe::App for App {
                         {
                             pick = true;
                         }
-                        ui.label(
-                            RichText::new(
-                                "un solo selector — podés elegir el SRT y el audio/video juntos (Ctrl+clic)",
-                            )
-                            .size(10.5)
-                            .color(dim()),
-                        );
+                        let can_whisper = self.new_media.is_some() && self.rx.is_none();
+                        ui.add_enabled_ui(can_whisper, |ui| {
+                            if ghost_button(ui, "🎙 SRT con Whisper")
+                                .on_hover_text(
+                                    "Transcribe el audio/video y completa el recuadro SRT (gratis, local).",
+                                )
+                                .clicked()
+                                && let Some(a) = self.new_media.clone()
+                            {
+                                self.start_local_srt(a, None, false);
+                            }
+                        });
+                        if self.rx.is_some() {
+                            ui.spinner();
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ghost_button(ui, "✨ Generar SRT con IA").clicked() {
+                            if ghost_button(ui, "✨ IA de texto").clicked() {
                                 open_gemini = true;
                             }
                         });
@@ -5773,40 +5838,198 @@ impl eframe::App for App {
             }
         }
 
-        // ---------------- Gemini window ----------------
+        // ---------------- Ventana Generar SRT ----------------
         if self.show_gemini {
             let mut open = true;
-            egui::Window::new("Generar SRT con IA")
+            egui::Window::new("Generar SRT")
                 .open(&mut open)
                 .collapsible(false)
-                .default_width(480.0)
+                .default_width(540.0)
                 .show(&ctx, |ui| {
+                    let busy = self.rx.is_some() || self.gemini_busy;
+                    let media = self.local_media_for_gen();
+                    let has_lyrics = !self.gemini_lyrics.trim().is_empty();
+
                     ui.label(
-                        RichText::new(
-                            "Pegá la letra o el texto del audio y Gemini propone un SRT:",
-                        )
-                        .size(12.0)
-                        .color(muted()),
+                        RichText::new("LETRA O TEXTO (opcional)")
+                            .size(9.5)
+                            .color(dim())
+                            .strong(),
                     );
+                    ui.add_space(3.0);
                     ui.add(
                         egui::TextEdit::multiline(&mut self.gemini_lyrics)
-                            .desired_rows(9)
+                            .desired_rows(5)
                             .desired_width(f32::INFINITY)
-                            .hint_text("Letra de la canción…"),
+                            .hint_text(
+                                "Pegá la letra aquí (una línea por subtítulo): sirve para «Alinear mi letra» o para generar con IA.",
+                            ),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
+                    settings_divider(ui);
+                    ui.add_space(10.0);
+
+                    // --- 1) Whisper local ---
+                    ui.label(
+                        RichText::new("1 · Gratis y local — Whisper (sin internet)")
+                            .size(13.0)
+                            .color(text()),
+                    );
+                    ui.label(
+                        RichText::new("Escucha el audio/video y arma el SRT con los tiempos reales. No usa la letra.")
+                            .size(11.0)
+                            .color(muted()),
+                    );
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        let ready = !self.gemini_busy && !self.settings.gemini_api_key.is_empty();
+                        ui.label(RichText::new("Modelo:").size(11.5).color(muted()));
+                        let cur = self.whisper_model();
+                        egui::ComboBox::from_id_salt("whisper-model-win")
+                            .selected_text(cur)
+                            .show_ui(ui, |ui| {
+                                for (id, desc) in MODEL_OPTIONS {
+                                    if ui
+                                        .selectable_label(
+                                            self.settings.whisper_model == *id,
+                                            format!("{id} · {desc}"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.settings.whisper_model = (*id).to_string();
+                                    }
+                                }
+                            });
+                    });
+                    ui.add_space(3.0);
+                    match &media {
+                        Some(p) => ui.label(
+                            RichText::new(format!(
+                                "Audio cargado: {}",
+                                p.file_name().and_then(|n| n.to_str()).unwrap_or("archivo")
+                            ))
+                            .size(11.0)
+                            .color(OK),
+                        ),
+                        None => ui.label(
+                            RichText::new(
+                                "Para activar esto falta el audio/video: elegilo en «Nuevo proyecto» (recuadro MEDIA) o abrí un proyecto con su audio.",
+                            )
+                            .size(11.0)
+                            .color(WARN),
+                        ),
+                    };
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let can = media.is_some() && !busy;
+                        ui.add_enabled_ui(can, |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("🎙 Generar SRT con Whisper").strong(),
+                                    )
+                                    .fill(accent()),
+                                )
+                                .on_hover_text("Transcribe el audio y arma los subtítulos.")
+                                .clicked()
+                                && let Some(a) = media.clone()
+                            {
+                                self.start_local_srt(a, None, false);
+                            }
+                        });
+                        let can_lyrics = media.is_some() && has_lyrics && !busy;
+                        ui.add_enabled_ui(can_lyrics, |ui| {
+                            if ui
+                                .add(egui::Button::new(RichText::new("Alinear mi letra")))
+                                .on_hover_text(
+                                    "Usa la letra de arriba (una línea por subtítulo) con los tiempos que detecta Whisper.",
+                                )
+                                .clicked()
+                                && let Some(a) = media.clone()
+                            {
+                                let lyrics = self.gemini_lyrics.clone();
+                                self.start_local_srt(a, Some(lyrics), false);
+                            }
+                        });
+                    });
+                    if media.is_some() && !has_lyrics {
+                        ui.label(
+                            RichText::new("«Alinear mi letra» se activa cuando pegás la letra arriba.")
+                                .size(10.5)
+                                .color(dim()),
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    settings_divider(ui);
+                    ui.add_space(10.0);
+
+                    // --- 2) Groq ---
+                    ui.label(
+                        RichText::new("2 · Nube gratis — Whisper large (Groq)")
+                            .size(13.0)
+                            .color(text()),
+                    );
+                    if self.settings.groq_api_key.trim().is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "Agregá tu API key gratis de Groq en ⚙ Ajustes › Whisper para transcribir en la nube (mejor texto, sin CPU).",
+                            )
+                            .size(11.0)
+                            .color(muted()),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Sube el audio a Groq y transcribe con Whisper large-v3-turbo (gratis, más preciso).",
+                            )
+                            .size(11.0)
+                            .color(muted()),
+                        );
+                        ui.add_space(4.0);
+                        ui.add_enabled_ui(media.is_some() && !busy, |ui| {
+                            if ui
+                                .add(egui::Button::new(RichText::new("☁ Transcribir con Groq")))
+                                .clicked()
+                                && let Some(a) = media.clone()
+                            {
+                                self.start_local_srt(a, None, true);
+                            }
+                        });
+                    }
+
+                    ui.add_space(10.0);
+                    settings_divider(ui);
+                    ui.add_space(10.0);
+
+                    // --- 3) IA de texto (Gemini / respaldo) ---
+                    ui.label(
+                        RichText::new("3 · Con IA de texto (Gemini o respaldo)")
+                            .size(13.0)
+                            .color(text()),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Pegá la letra o el texto: el modelo arma el SRT con tiempos estimados. NO escucha el audio.",
+                        )
+                        .size(11.0)
+                        .color(muted()),
+                    );
+                    ui.add_space(4.0);
+                    let has_llm = !self.settings.gemini_api_key.trim().is_empty()
+                        || (!self.settings.extra_api_url.trim().is_empty()
+                            && !self.settings.extra_model.trim().is_empty());
+                    ui.horizontal(|ui| {
+                        let ready = !busy && has_llm && has_lyrics;
                         ui.add_enabled_ui(ready, |ui| {
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("Generar SRT").strong())
+                                    egui::Button::new(RichText::new("Generar SRT con IA").strong())
                                         .fill(accent()),
                                 )
                                 .clicked()
                             {
                                 self.gemini_busy = true;
-                                self.status = "Generando SRT con Gemini…".to_string();
+                                self.status = "Generando SRT con IA…".to_string();
                                 let (tx, rx) = channel();
                                 self.gemini_rx = Some(rx);
                                 let key = self.settings.gemini_api_key.clone();
@@ -5829,85 +6052,35 @@ impl eframe::App for App {
                                 });
                             }
                         });
-                        if self.gemini_busy {
-                            ui.spinner();
-                            ui.label(RichText::new("Generando…").size(12.0).color(muted()));
-                        } else if self.settings.gemini_api_key.is_empty()
-                            && self.settings.extra_api_url.trim().is_empty()
-                        {
+                        if !has_llm {
                             ui.label(
-                                RichText::new("Configurá la API key en ⚙ Ajustes")
-                                    .size(11.0)
+                                RichText::new("Configurá la API key en ⚙ Ajustes › Gemini")
+                                    .size(10.5)
                                     .color(WARN),
+                            );
+                        } else if !has_lyrics {
+                            ui.label(
+                                RichText::new("Pegá la letra o el texto").size(10.5).color(dim()),
                             );
                         }
                     });
-                    ui.add_space(12.0);
-                    settings_divider(ui);
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Gratis y local (Whisper, sin internet ni API)")
-                            .size(12.5)
-                            .color(text()),
-                    );
-                    let media = self.local_media_for_gen();
-                    let busy = self.rx.is_some() || self.gemini_busy;
-                    ui.label(
-                        RichText::new(match &media {
-                            Some(p) => format!(
-                                "Audio: {}",
-                                p.file_name().and_then(|n| n.to_str()).unwrap_or("archivo")
-                            ),
-                            None => "Elegí un audio/video en «Nuevo proyecto» o abrí un proyecto para poder transcribir."
-                                .to_string(),
-                        })
-                        .size(11.0)
-                        .color(muted()),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.add_enabled_ui(media.is_some() && !busy, |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("🎙 Generar SRT con Whisper").strong(),
-                                    )
-                                    .fill(accent()),
-                                )
-                                .on_hover_text(
-                                    "Transcribe el audio con Whisper local y arma los subtítulos. Gratis, sin API.",
-                                )
-                                .clicked()
-                                && let Some(a) = media.clone()
-                            {
-                                self.start_local_srt(a, None);
-                            }
-                        });
-                        let has_lyrics = !self.gemini_lyrics.trim().is_empty();
-                        ui.add_enabled_ui(media.is_some() && has_lyrics && !busy, |ui| {
-                            if ui
-                                .add(egui::Button::new(RichText::new("Alinear la letra con Whisper")))
-                                .on_hover_text(
-                                    "Usa la letra de arriba (una línea por subtítulo) y los tiempos que detecta Whisper en el audio.",
-                                )
-                                .clicked()
-                                && let Some(a) = media.clone()
-                            {
-                                let lyrics = self.gemini_lyrics.clone();
-                                self.start_local_srt(a, Some(lyrics));
-                            }
-                        });
-                    });
-                    if self.rx.is_some() {
+                    if self.gemini_busy {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::ProgressBar::new(self.progress)
-                                    .desired_width(260.0)
-                                    .animate(true),
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Generando con IA…").size(12.0).color(muted()),
                             );
-                            ui.label(RichText::new(&self.stage).size(11.0).color(muted()));
                         });
+                    }
+                    if self.rx.is_some() {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::ProgressBar::new(self.progress)
+                                .desired_width(300.0)
+                                .animate(true),
+                        );
+                        ui.label(RichText::new(&self.stage).size(11.0).color(muted()));
                     }
                 });
             if !open {
@@ -6066,6 +6239,7 @@ fn main() -> eframe::Result {
             match std::env::var("SINCRO_START").as_deref() {
                 Ok("settings") => app.view = View::Settings,
                 Ok("new") => app.reset_new_project(),
+                Ok("ia") => app.show_gemini = true,
                 _ => {}
             }
             let has_files = initial_srt.is_some() || initial_audio.is_some();
