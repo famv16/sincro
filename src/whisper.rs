@@ -3,6 +3,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
@@ -65,6 +66,7 @@ pub fn transcribe_groq(
     field("model", model);
     field("response_format", "verbose_json");
     field("timestamp_granularities[]", "word");
+    field("temperature", "0");
     body.extend_from_slice(
         format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
@@ -132,8 +134,20 @@ pub fn installed_model_bytes(name: &str) -> Option<u64> {
 /// Download the ggml model if it is missing. `progress(done_bytes, total_bytes)`.
 pub fn ensure_model(
     name: &str,
-    mut progress: impl FnMut(u64, Option<u64>),
+    progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
+    ensure_model_cancellable(name, progress, &AtomicBool::new(false))
+}
+
+/// Same as [`ensure_model`] but aborts between chunks when `cancel` is set.
+pub fn ensure_model_cancellable(
+    name: &str,
+    mut progress: impl FnMut(u64, Option<u64>),
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("descarga cancelada".to_string());
+    }
     let path = model_path(name);
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() > 1_000_000 {
@@ -154,6 +168,11 @@ pub fn ensure_model(
     let mut buf = [0u8; 64 * 1024];
     let mut done: u64 = 0;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("descarga cancelada".to_string());
+        }
         let n = reader
             .read(&mut buf)
             .map_err(|e| format!("error descargando el modelo: {e}"))?;
@@ -179,7 +198,11 @@ pub fn transcribe_words(
     model: &Path,
     on_progress: Arc<dyn Fn(i32) + Send + Sync>,
     initial_prompt: Option<&str>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<Vec<AlignedWord>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelado".to_string());
+    }
     let ctx = WhisperContext::new_with_params(model, WhisperContextParameters::default())
         .map_err(|e| format!("no se pudo cargar el modelo de Whisper: {e}"))?;
     let mut state = ctx
@@ -204,10 +227,19 @@ pub fn transcribe_words(
     }
     let cb = on_progress.clone();
     params.set_progress_callback_safe(move |p: i32| cb(p));
+    let cancel_cb = cancel.clone();
+    params.set_abort_callback_safe(move || cancel_cb.load(Ordering::Relaxed));
 
-    state
-        .full(params, samples)
-        .map_err(|e| format!("Whisper falló: {e}"))?;
+    state.full(params, samples).map_err(|e| {
+        if cancel.load(Ordering::Relaxed) {
+            "Cancelado".to_string()
+        } else {
+            format!("Whisper falló: {e}")
+        }
+    })?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelado".to_string());
+    }
 
     let mut words: Vec<AlignedWord> = Vec::new();
     let mut current: Option<(String, f64, f64, f64, usize)> = None;

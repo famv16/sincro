@@ -1,7 +1,9 @@
 //! Machine capabilities (CPU / RAM), Whisper model recommendations and
 //! Demucs (vocal separation) detection / installation for Linux and Windows.
 
+use std::fs::File;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -191,7 +193,11 @@ fn download_to(
     url: &str,
     dest: &Path,
     mut progress: impl FnMut(u64, Option<u64>),
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("instalación cancelada".to_string());
+    }
     let mut response = ureq::get(url)
         .call()
         .map_err(|e| format!("no se pudo descargar el instalador: {e}"))?;
@@ -203,6 +209,11 @@ fn download_to(
     let mut buf = [0u8; 64 * 1024];
     let mut done: u64 = 0;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            return Err("instalación cancelada".to_string());
+        }
         let n = reader
             .read(&mut buf)
             .map_err(|e| format!("error descargando el instalador: {e}"))?;
@@ -237,24 +248,57 @@ fn uv_error_tail(out: &std::process::Output) -> String {
     lines.into_iter().rev().collect::<Vec<_>>().join(" · ")
 }
 
-fn run_uv(uv: &Path, args: &[&str], dir: &Path) -> Result<(), String> {
-    let out = Command::new(uv)
+fn tail_of(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .rev()
+        .take(4)
+        .collect();
+    lines.into_iter().rev().collect::<Vec<_>>().join(" · ")
+}
+
+fn run_uv(uv: &Path, args: &[&str], dir: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("instalación cancelada".to_string());
+    }
+    let log_path = dir.join("install.log");
+    let log = File::create(&log_path).map_err(|e| format!("no se pudo crear el log: {e}"))?;
+    let log_err = log.try_clone().map_err(|e| e.to_string())?;
+    let mut child = Command::new(uv)
         .args(args)
         .current_dir(dir)
         .env("UV_PYTHON_INSTALL_DIR", dir.join("python"))
         .env("UV_CACHE_DIR", dir.join("cache"))
         .env("UV_PYTHON_PREFERENCE", "only-managed")
         .env("UV_LINK_MODE", "copy")
-        .output()
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(log_err))
+        .spawn()
         .map_err(|e| format!("no se pudo iniciar el instalador: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let tail = uv_error_tail(&out);
-        if tail.is_empty() {
-            Err(format!("falló la instalación ({:?})", out.status.code()))
-        } else {
-            Err(format!("falló la instalación: {tail}"))
+    drop(log);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("instalación cancelada".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let tail = tail_of(&text);
+                return if tail.is_empty() {
+                    Err(format!("falló la instalación ({:?})", status.code()))
+                } else {
+                    Err(format!("falló la instalación: {tail}"))
+                };
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(120)),
+            Err(e) => return Err(format!("falló la instalación: {e}")),
         }
     }
 }
@@ -263,9 +307,15 @@ fn run_uv(uv: &Path, args: &[&str], dir: &Path) -> Result<(), String> {
 /// descarga un instalador portátil (uv), un Python propio y los paquetes
 /// (PyTorch CPU + Demucs). No modifica el sistema ni necesita Python del sistema.
 /// `report(texto, progreso 0..1)` informa cada etapa.
-pub fn install_demucs(report: &dyn Fn(&str, Option<f32>)) -> Result<(), String> {
+pub fn install_demucs(
+    report: &dyn Fn(&str, Option<f32>),
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let dir = demucs_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("no se pudo crear {dir:?}: {e}"))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("instalación cancelada".to_string());
+    }
 
     // 1) Instalador portátil uv (sólo se baja una vez).
     let uv = uv_bin();
@@ -286,7 +336,7 @@ pub fn install_demucs(report: &dyn Fn(&str, Option<f32>)) -> Result<(), String> 
                 ),
                 Some(frac),
             );
-        })?;
+        }, cancel)?;
         report("Preparando el instalador…", Some(0.10));
         let extract = dir.join("uv-extract");
         let _ = std::fs::remove_dir_all(&extract);
@@ -326,7 +376,7 @@ pub fn install_demucs(report: &dyn Fn(&str, Option<f32>)) -> Result<(), String> 
 
     // 2) Python portátil administrado por uv dentro de la carpeta de Sincro.
     report("Descargando Python portátil…", Some(0.14));
-    run_uv(&uv, &["python", "install", "3.11"], &dir)
+    run_uv(&uv, &["python", "install", "3.11"], &dir, cancel)
         .map_err(|e| format!("no se pudo preparar Python portátil ({e})"))?;
     report("Preparando el entorno de Demucs…", Some(0.24));
     let venv = dir.join("venv");
@@ -340,6 +390,7 @@ pub fn install_demucs(report: &dyn Fn(&str, Option<f32>)) -> Result<(), String> 
         &uv,
         &["venv", "--python", "3.11", venv_arg],
         &dir,
+        cancel,
     )
     .map_err(|e| format!("no se pudo crear el entorno ({e})"))?;
     let py = demucs_venv_python();
@@ -372,6 +423,7 @@ pub fn install_demucs(report: &dyn Fn(&str, Option<f32>)) -> Result<(), String> 
             "torchaudio==2.11.0+cpu",
         ],
         &dir,
+        cancel,
     )
     .map_err(|e| format!("no se pudo instalar PyTorch CPU ({e})"))?;
     report("Preparando dependencias de PyTorch…", Some(0.55));
@@ -391,6 +443,7 @@ pub fn install_demucs(report: &dyn Fn(&str, Option<f32>)) -> Result<(), String> 
             "numpy",
         ],
         &dir,
+        cancel,
     )
     .map_err(|e| format!("no se pudieron instalar las dependencias de PyTorch ({e})"))?;
 
@@ -400,9 +453,13 @@ pub fn install_demucs(report: &dyn Fn(&str, Option<f32>)) -> Result<(), String> 
         &uv,
         &["pip", "install", "--python", &py_str, "demucs"],
         &dir,
+        cancel,
     )
     .map_err(|e| format!("no se pudo instalar Demucs ({e})"))?;
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err("instalación cancelada".to_string());
+    }
     // 5) Verificar y marcar la instalación como completa.
     report("Verificando la instalación…", Some(0.96));
     let out = Command::new(&py)

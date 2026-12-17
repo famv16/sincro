@@ -47,10 +47,46 @@ fn has_alnum(s: &str) -> bool {
     s.chars().any(|c| c.is_alphanumeric())
 }
 
-fn wrap_lines(text: &str) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
+fn capitalize_first(s: &str) -> String {
+    let mut ch = s.chars();
+    match ch.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + ch.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Parte el texto en 1–2 líneas de hasta `MAX_LINE` caracteres, balanceadas.
+fn wrap_lines_balanced(text: &str) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let total: usize = words.iter().map(|w| w.chars().count()).sum::<usize>()
+        + words.len().saturating_sub(1);
+    if total <= MAX_LINE {
+        return vec![text.to_string()];
+    }
+    let mut best: Option<(usize, String, String)> = None;
+    for split in 1..words.len() {
+        let l1 = words[..split].join(" ");
+        let l2 = words[split..].join(" ");
+        let n1 = l1.chars().count();
+        let n2 = l2.chars().count();
+        if n1 <= MAX_LINE && n2 <= MAX_LINE {
+            let worst = n1.max(n2);
+            if best.as_ref().map(|(w, _, _)| worst < *w).unwrap_or(true) {
+                best = Some((worst, l1, l2));
+            }
+        }
+    }
+    if let Some((_, l1, l2)) = best {
+        return vec![l1, l2];
+    }
+    // No entra en 2 líneas: devuelve el ajuste greedy (el llamador lo evita
+    // cortando el cue antes de pasarse de 2 líneas).
+    let mut lines = Vec::new();
     let mut cur = String::new();
-    for w in text.split_whitespace() {
+    for w in words {
         if cur.is_empty() {
             cur.push_str(w);
         } else if cur.chars().count() + 1 + w.chars().count() <= MAX_LINE {
@@ -67,26 +103,45 @@ fn wrap_lines(text: &str) -> Vec<String> {
     lines
 }
 
-fn capitalize_first(s: &str) -> String {
-    let mut ch = s.chars();
-    match ch.next() {
-        Some(c) => c.to_uppercase().collect::<String>() + ch.as_str(),
-        None => String::new(),
-    }
+fn fits_two_lines(text: &str) -> bool {
+    let lines = wrap_lines_balanced(text);
+    !lines.is_empty()
+        && lines.len() <= 2
+        && lines.iter().all(|l| l.chars().count() <= MAX_LINE)
 }
 
-/// Arma cues legibles (1–2 líneas, ≤ 6 s) a partir de las palabras de Whisper.
+/// Arma subtítulos legibles a partir de las palabras de Whisper/Groq:
+/// 1–2 líneas de ≤ 42 caracteres, hasta 6 s, cortes en pausas y puntuación,
+/// sin perder palabras ni solapar tiempos.
 pub fn srt_from_words(words: &[AlignedWord]) -> Result<SrtFile, String> {
-    let mut cues: Vec<SrtCue> = Vec::new();
-    let mut cur: Vec<(String, i64, i64)> = Vec::new();
+    struct Piece {
+        text: String,
+        start: i64,
+        end: i64,
+    }
+    let mut tokens: Vec<Piece> = Vec::new();
+    for w in words {
+        let text = clean_text(&w.text);
+        if text.is_empty() || !has_alnum(&text) {
+            continue;
+        }
+        let start = (w.start.max(0.0) * 1000.0).round() as i64;
+        let mut end = (w.end.max(w.start) * 1000.0).round() as i64;
+        if end <= start {
+            end = start + 140;
+        }
+        tokens.push(Piece { text, start, end });
+    }
 
-    fn flush(cur: &mut Vec<(String, i64, i64)>, cues: &mut Vec<SrtCue>) {
+    let mut cues: Vec<SrtCue> = Vec::new();
+
+    fn flush(cur: &mut Vec<Piece>, cues: &mut Vec<SrtCue>) {
         if cur.is_empty() {
             return;
         }
-        let start = cur.iter().map(|(_, s, _)| *s).min().unwrap_or(0);
-        let last_end = cur.iter().map(|(_, _, e)| *e).max().unwrap_or(start);
-        let mut end = last_end + 90;
+        let start = cur.iter().map(|p| p.start).min().unwrap_or(0);
+        let last_end = cur.iter().map(|p| p.end).max().unwrap_or(start);
+        let mut end = last_end + 100;
         if end - start < MIN_CUE_MS {
             end = start + MIN_CUE_MS;
         }
@@ -95,15 +150,20 @@ pub fn srt_from_words(words: &[AlignedWord]) -> Result<SrtFile, String> {
         }
         let join = cur
             .iter()
-            .map(|(t, _, _)| t.as_str())
+            .map(|p| p.text.as_str())
             .collect::<Vec<_>>()
             .join(" ");
         cur.clear();
-        let lines = wrap_lines(&join);
+        let lines = wrap_lines_balanced(&join);
         if lines.is_empty() {
             return;
         }
-        let text = lines.into_iter().take(2).collect::<Vec<_>>().join("\n");
+        let text = lines
+            .iter()
+            .take(2)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
         if !has_alnum(&text) {
             return;
         }
@@ -116,37 +176,48 @@ pub fn srt_from_words(words: &[AlignedWord]) -> Result<SrtFile, String> {
         ));
     }
 
-    for w in words {
-        let text = clean_text(&w.text);
-        if text.is_empty() || !has_alnum(&text) {
-            continue;
-        }
-        let start = (w.start.max(0.0) * 1000.0).round() as i64;
-        let mut end = (w.end.max(w.start) * 1000.0).round() as i64;
-        if end <= start {
-            end = start + 140;
-        }
-        if let Some((_, _, last_end)) = cur.last()
-            && start - *last_end > GAP_MS
+    let mut cur: Vec<Piece> = Vec::new();
+    for token in tokens {
+        if let Some(last) = cur.last()
+            && token.start - last.end > GAP_MS
         {
             flush(&mut cur, &mut cues);
         }
-        let joined_len: usize = cur.iter().map(|(t, _, _)| t.chars().count() + 1).sum::<usize>()
-            + text.chars().count();
-        let first_start = cur.first().map(|(_, s, _)| *s).unwrap_or(start);
-        let too_long = joined_len > MAX_LINE * 2;
-        let too_long_time = end - first_start > MAX_CUE_MS;
-        if !cur.is_empty() && (too_long || too_long_time) {
-            flush(&mut cur, &mut cues);
+        if !cur.is_empty() {
+            let prospective = cur
+                .iter()
+                .map(|p| p.text.as_str())
+                .chain(std::iter::once(token.text.as_str()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let first_start = cur.first().map(|p| p.start).unwrap_or(token.start);
+            let duration = token.end - first_start;
+            if duration > MAX_CUE_MS || !fits_two_lines(&prospective) {
+                flush(&mut cur, &mut cues);
+            }
         }
         let ends_sentence = matches!(
-            text.chars().last(),
+            token.text.chars().last(),
             Some('.') | Some('!') | Some('?') | Some('…')
         );
-        cur.push((text, start, end));
-        let cur_start = cur.first().unwrap().1;
-        let cur_end = cur.iter().map(|(_, _, e)| *e).max().unwrap_or(cur_start);
-        if ends_sentence && cur_end - cur_start >= 1200 {
+        let ends_clause = matches!(
+            token.text.chars().last(),
+            Some(',') | Some(';') | Some(':')
+        );
+        cur.push(Piece {
+            text: token.text,
+            start: token.start,
+            end: token.end,
+        });
+        let cur_start = cur.first().map(|p| p.start).unwrap_or(0);
+        let cur_end = cur.iter().map(|p| p.end).max().unwrap_or(cur_start);
+        let cur_len: usize = cur
+            .iter()
+            .map(|p| p.text.chars().count() + 1)
+            .sum::<usize>();
+        if (ends_sentence && (cur_end - cur_start >= 900 || cur_len >= 24))
+            || (ends_clause && cur_len >= 30)
+        {
             flush(&mut cur, &mut cues);
         }
     }
@@ -154,7 +225,14 @@ pub fn srt_from_words(words: &[AlignedWord]) -> Result<SrtFile, String> {
 
     for i in 0..cues.len() {
         if i > 0 && cues[i].start_ms < cues[i - 1].end_ms + 10 {
-            cues[i].start_ms = cues[i - 1].end_ms + 10;
+            let prev_start = cues[i - 1].start_ms;
+            let new_prev_end = (cues[i].start_ms - 10).max(prev_start + 300);
+            if new_prev_end < cues[i].end_ms {
+                cues[i - 1].end_ms = new_prev_end;
+            }
+            if cues[i].start_ms <= cues[i - 1].end_ms {
+                cues[i].start_ms = cues[i - 1].end_ms + 10;
+            }
         }
         if cues[i].end_ms <= cues[i].start_ms {
             cues[i].end_ms = cues[i].start_ms + 400;
@@ -267,6 +345,79 @@ mod tests {
     #[test]
     fn empty_words_is_an_error() {
         assert!(srt_from_words(&[]).is_err());
+    }
+
+    #[test]
+    fn never_drops_words_and_keeps_lines_short() {
+        let mut words = Vec::new();
+        let mut t = 0.0;
+        for i in 0..80 {
+            words.push(w("palabra", t, t + 0.28));
+            t += 0.32;
+            let _ = i;
+        }
+        let srt = srt_from_words(&words).unwrap();
+        assert!(srt.cues.len() > 2);
+        let joined: Vec<String> = srt
+            .cues
+            .iter()
+            .flat_map(|c| {
+                c.text
+                    .to_lowercase()
+                    .split_whitespace()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(joined.len(), 80);
+        for c in &srt.cues {
+            let lines: Vec<&str> = c.text.lines().collect();
+            assert!(lines.len() <= 2, "más de 2 líneas: {:?}", c.text);
+            for l in lines {
+                assert!(l.chars().count() <= MAX_LINE, "línea larga: {l}");
+            }
+            assert!(c.end_ms - c.start_ms <= MAX_CUE_MS);
+            assert!(c.end_ms - c.start_ms >= 300);
+        }
+        for pair in srt.cues.windows(2) {
+            assert!(pair[1].start_ms > pair[0].end_ms);
+        }
+    }
+
+    #[test]
+    fn breaks_at_sentence_end_and_balances_lines() {
+        let words = vec![
+            w("esta", 0.0, 0.2),
+            w("es", 0.3, 0.45),
+            w("una", 0.5, 0.7),
+            w("frase", 0.75, 1.0),
+            w("completa.", 1.05, 1.4),
+            w("ahora", 1.8, 2.0),
+            w("viene", 2.1, 2.4),
+            w("otra", 2.5, 2.7),
+            w("idea", 2.8, 3.1),
+            w("distinta", 3.2, 3.6),
+        ];
+        let srt = srt_from_words(&words).unwrap();
+        assert_eq!(srt.cues.len(), 2);
+        assert!(srt.cues[0].text.ends_with("completa."));
+        assert!(srt.cues[1].text.to_lowercase().starts_with("ahora"));
+        // Líneas balanceadas cuando el cue es largo.
+        let long: Vec<AlignedWord> = "uno dos tres cuatro cinco seis siete ocho nueve diez once doce trece catorce"
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, t)| w(t, i as f64 * 0.3, i as f64 * 0.3 + 0.25))
+            .collect();
+        let srt2 = srt_from_words(&long).unwrap();
+        for c in &srt2.cues {
+            let lines: Vec<&str> = c.text.lines().collect();
+            if lines.len() == 2 {
+                let a = lines[0].chars().count();
+                let b = lines[1].chars().count();
+                assert!(a <= MAX_LINE && b <= MAX_LINE);
+                assert!((a as i32 - b as i32).abs() <= 12, "desbalanceadas: {lines:?}");
+            }
+        }
     }
 
     #[test]

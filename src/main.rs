@@ -974,33 +974,6 @@ fn is_media_ext(ext: &str) -> bool {
     )
 }
 
-fn split_two_lines(text: &str, max_chars: usize) -> (String, String) {
-    let t = text.trim();
-    if t.chars().count() <= max_chars || max_chars < 6 {
-        return (t.to_string(), String::new());
-    }
-    let words: Vec<&str> = t.split_whitespace().collect();
-    let mut line1 = String::new();
-    let mut line2 = String::new();
-    let target = t.chars().count() / 2;
-    for w in words {
-        let cand = if line1.is_empty() {
-            w.to_string()
-        } else {
-            format!("{line1} {w}")
-        };
-        if line2.is_empty() && cand.chars().count() <= target.max(4) {
-            line1 = cand;
-        } else if line2.is_empty() {
-            line2 = w.to_string();
-        } else {
-            line2.push(' ');
-            line2.push_str(w);
-        }
-    }
-    (line1, line2)
-}
-
 fn theme_card(
     ui: &mut egui::Ui,
     name: &str,
@@ -1209,6 +1182,97 @@ fn inline_download_fraction(progress: f32) -> f32 {
     ((progress - 0.05) / 0.10).clamp(0.0, 1.0)
 }
 
+fn run_demucs_cancellable(
+    cmd: &[String],
+    out_dir: &PathBuf,
+    audio: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if cmd.is_empty() {
+        return Err("Demucs no está instalado".to_string());
+    }
+    let mut child = std::process::Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .args(["--two-stems", "vocals", "-n", "htdemucs", "-o"])
+        .arg(out_dir)
+        .arg(audio)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("no se pudo ejecutar demucs: {e}"))?;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Cancelado".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err("Demucs falló al separar la voz".to_string())
+                };
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(150)),
+            Err(e) => return Err(format!("Demucs falló: {e}")),
+        }
+    }
+}
+
+fn peaks_cache_path(audio: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    audio.to_string_lossy().hash(&mut h);
+    if let Ok(meta) = std::fs::metadata(audio) {
+        meta.len().hash(&mut h);
+        if let Ok(modified) = meta.modified()
+            && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            dur.as_nanos().hash(&mut h);
+        }
+    }
+    sincro::settings::app_data_dir()
+        .join("cache")
+        .join("peaks")
+        .join(format!("{:016x}.bin", h.finish()))
+}
+
+fn load_peaks_cache(audio: &Path) -> Option<(f64, Vec<f32>)> {
+    let bytes = std::fs::read(peaks_cache_path(audio)).ok()?;
+    if bytes.len() < 16 || &bytes[0..4] != b"SKP1" {
+        return None;
+    }
+    let dur = f64::from_le_bytes(bytes[4..12].try_into().ok()?);
+    let count = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    if bytes.len() != 16 + count * 4 {
+        return None;
+    }
+    let peaks: Vec<f32> = bytes[16..]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if peaks.is_empty() || !dur.is_finite() || dur <= 0.0 {
+        return None;
+    }
+    Some((dur, peaks))
+}
+
+fn save_peaks_cache(audio: &Path, duration: f64, peaks: &[f32]) {
+    let path = peaks_cache_path(audio);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = Vec::with_capacity(16 + peaks.len() * 4);
+    out.extend_from_slice(b"SKP1");
+    out.extend_from_slice(&duration.to_le_bytes());
+    out.extend_from_slice(&(peaks.len() as u32).to_le_bytes());
+    for p in peaks {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    let _ = std::fs::write(path, out);
+}
+
 /// Velocidad, precisión y RAM aproximada de cada modelo de Whisper local.
 fn whisper_model_specs(id: &str) -> (&'static str, &'static str, &'static str) {
     match id {
@@ -1298,6 +1362,71 @@ fn cue_colors(cue: &CueView) -> (Color32, Color32, Color32) {
             Color32::from_rgb(203, 213, 225),
         )
     }
+}
+
+fn volume_slider(ui: &mut egui::Ui, volume: &mut f32, width: f32, enabled: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(width.max(40.0), 24.0),
+        if enabled {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hovered = enabled && (resp.hovered() || resp.dragged());
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter_at(rect);
+    let rail = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 2.0, rect.center().y - 2.5),
+        egui::pos2(rect.right() - 2.0, rect.center().y + 2.5),
+    );
+    p.rect_filled(rail, CornerRadius::same(3), Color32::from_rgb(26, 33, 51));
+    let v = volume.clamp(0.0, 1.0);
+    let kx = rail.left() + rail.width() * v;
+    if v > 0.0 {
+        p.rect_filled(
+            egui::Rect::from_min_max(rail.left_top(), egui::pos2(kx, rail.bottom())),
+            CornerRadius::same(3),
+            if enabled { accent() } else { dim() },
+        );
+    }
+    let thumb = egui::pos2(kx, rect.center().y);
+    if hovered {
+        p.circle_filled(
+            thumb,
+            10.0,
+            Color32::from_rgba_unmultiplied(124, 108, 246, 60),
+        );
+    }
+    p.circle_filled(
+        thumb,
+        if hovered { 6.5 } else { 5.5 },
+        if enabled { Color32::WHITE } else { dim() },
+    );
+    let mut changed = false;
+    if enabled {
+        if resp.double_clicked() {
+            if (*volume - 1.0).abs() > 1e-4 {
+                *volume = 1.0;
+                changed = true;
+            }
+        } else if (resp.clicked() || resp.dragged())
+            && let Some(pt) = resp.interact_pointer_pos()
+        {
+            let nv = ((pt.x - rail.left()) / rail.width().max(1.0)).clamp(0.0, 1.0);
+            if (*volume - nv).abs() > 1e-4 {
+                *volume = nv;
+                changed = true;
+            }
+        }
+    }
+    let pct = (volume.clamp(0.0, 1.0) * 100.0).round();
+    let _ = resp.on_hover_text(format!(
+        "Volumen: {pct:.0} %\nArrastrá o hacé clic para subir/bajar · doble clic = 100 %"
+    ));
+    changed
 }
 
 fn zoom_slider(ui: &mut egui::Ui, zoom: &mut f32) -> Option<f32> {
@@ -1618,7 +1747,7 @@ fn draw_timeline(
     drag: &mut Option<DragOp>,
 ) -> TimelineHits {
     let width = ui.available_width();
-    let height = 214.0;
+    let height = 228.0;
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
@@ -1635,8 +1764,8 @@ fn draw_timeline(
     let time_to_x = |t: f64| inner_left + ((t - view.0) / span).clamp(0.0, 1.0) as f32 * plot_w;
 
     // ---- waveform area (top) ----
-    let wave_mid = rect.top() + 85.0;
-    let max_half = 46.0;
+    let wave_mid = rect.top() + 101.0;
+    let max_half = 44.0;
     painter.line_segment(
         [
             egui::pos2(rect.left(), wave_mid),
@@ -1653,8 +1782,8 @@ fn draw_timeline(
             let x1 = time_to_x(a);
             let x2 = time_to_x(b).max(x1 + 2.0);
             let r = egui::Rect::from_min_max(
-                egui::pos2(x1, rect.top() + 30.0),
-                egui::pos2(x2, rect.top() + 140.0),
+                egui::pos2(x1, rect.top() + 48.0),
+                egui::pos2(x2, rect.top() + 154.0),
             );
             painter.rect_filled(
                 r,
@@ -1694,7 +1823,7 @@ fn draw_timeline(
     }
 
     // ---- regla de tiempo arriba (marcas menores y etiquetas de segundos) ----
-    let ruler_y = rect.top() + 22.0;
+    let ruler_y = rect.top() + 43.0;
     painter.line_segment(
         [
             egui::pos2(rect.left(), ruler_y),
@@ -1726,25 +1855,35 @@ fn draw_timeline(
             ),
         );
         if is_major {
-            let label = if step < 1.0 {
-                format!("{:.1}s", mt)
+            let playhead_x = if pos >= view.0 && pos <= view.1 {
+                Some(time_to_x(pos))
             } else {
-                format!("{:.0}:{:02}", (mt / 60.0) as i64, (mt % 60.0) as i32)
+                None
             };
-            painter.text(
-                egui::pos2(x, ruler_y - 12.0),
-                Align2::CENTER_BOTTOM,
-                label,
-                FontId::monospace(10.0),
-                muted(),
-            );
+            let near_playhead = playhead_x
+                .map(|px| (x - px).abs() < 38.0)
+                .unwrap_or(false);
+            if !near_playhead {
+                let label = if step < 1.0 {
+                    format!("{:.1}s", mt)
+                } else {
+                    format!("{:.0}:{:02}", (mt / 60.0) as i64, (mt % 60.0) as i32)
+                };
+                painter.text(
+                    egui::pos2(x, ruler_y - 13.0),
+                    Align2::CENTER_BOTTOM,
+                    label,
+                    FontId::monospace(10.0),
+                    muted(),
+                );
+            }
         }
         mt += minor;
     }
 
     // ---- bloques de cues: ocupan toda la banda de la onda (la onda queda fija) ----
-    let lane_top = rect.top() + 30.0;
-    let lane_bottom = rect.top() + 140.0;
+    let lane_top = rect.top() + 50.0;
+    let lane_bottom = rect.top() + 154.0;
     let lane = egui::Rect::from_min_max(
         egui::pos2(rect.left() + 2.0, lane_top),
         egui::pos2(rect.right() - 2.0, lane_bottom),
@@ -1783,39 +1922,34 @@ fn draw_timeline(
                 );
             }
             if block.width() > 62.0 {
-                let (font_size, char_w) = if block.width() < 96.0 {
-                    (9.5_f32, 5.4_f32)
-                } else if block.width() < 150.0 {
-                    (10.5_f32, 5.9_f32)
+                let font_size = if block.width() < 110.0 {
+                    9.5_f32
+                } else if block.width() < 180.0 {
+                    10.5_f32
                 } else {
-                    (12.0_f32, 6.6_f32)
+                    11.5_f32
                 };
-                let chars = ((block.width() - 10.0) / char_w).max(4.0) as usize;
-                let (l1, l2) = split_two_lines(&cue.text, chars);
-                if l2.is_empty() {
-                    clipped.text(
-                        egui::pos2(block.center().x, block.center().y + 4.0),
-                        Align2::CENTER_CENTER,
-                        l1,
-                        FontId::proportional(font_size),
-                        text_color,
-                    );
+                let wrap_w = (block.width() - 12.0).max(20.0);
+                let galley = painter.layout(
+                    cue.text.clone(),
+                    FontId::proportional(font_size),
+                    text_color,
+                    wrap_w,
+                );
+                let gw = galley.size().x;
+                let gh = galley.size().y;
+                let top_limit = block.top() + 22.0;
+                let avail_h = (block.bottom() - 6.0 - top_limit).max(10.0);
+                let y = if gh <= avail_h {
+                    top_limit + (avail_h - gh) / 2.0
                 } else {
-                    clipped.text(
-                        egui::pos2(block.center().x, block.center().y - 5.0),
-                        Align2::CENTER_CENTER,
-                        l1,
-                        FontId::proportional(font_size),
-                        text_color,
-                    );
-                    clipped.text(
-                        egui::pos2(block.center().x, block.center().y + 10.0),
-                        Align2::CENTER_CENTER,
-                        l2,
-                        FontId::proportional(font_size),
-                        text_color,
-                    );
-                }
+                    top_limit
+                };
+                clipped.galley(
+                    egui::pos2(block.center().x - gw / 2.0, y),
+                    galley,
+                    text_color,
+                );
             }
         }
         let hovered_block = hover_pos.map(|p| block.contains(p)).unwrap_or(false);
@@ -1995,7 +2129,7 @@ fn draw_timeline(
                     text(),
                 );
             }
-        } else if p.y > lane_top - 4.0 && p.y < lane_bottom + 6.0 {
+        } else if p.y < rect.bottom() - 30.0 {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             let hx = p.x.clamp(inner_left, inner_left + plot_w);
             painter.line_segment(
@@ -2027,13 +2161,13 @@ fn draw_timeline(
     if pos >= view.0 && pos <= view.1 {
         let px = time_to_x(pos);
         painter.line_segment(
-            [egui::pos2(px, rect.top() + 22.0), egui::pos2(px, lane_bottom)],
+            [egui::pos2(px, ruler_y), egui::pos2(px, lane_bottom)],
             Stroke::new(2.0, PLAYHEAD),
         );
         let pill = egui::Rect::from_center_size(
             egui::pos2(
                 px.clamp(rect.left() + 36.0, rect.right() - 36.0),
-                rect.top() + 12.0,
+                rect.top() + 10.0,
             ),
             egui::vec2(66.0, 16.0),
         );
@@ -2127,9 +2261,8 @@ fn draw_timeline(
     {
         if let Some((idx, _)) = blocks.iter().find(|(_, r)| r.contains(p)) {
             select_cue = Some(*idx);
-        } else if p.y > lane_top - 4.0 && p.y < lane_bottom + 6.0 {
-            seek_to = Some(time_at_x(p.x));
         }
+        seek_to = Some(time_at_x(p.x));
     }
     if response.double_clicked()
         && let Some(p) = response.interact_pointer_pos()
@@ -2181,18 +2314,12 @@ fn video_preview_params(quality: &str) -> (u32, f64) {
     }
 }
 
-fn video_preview_label(quality: &str) -> &'static str {
-    match quality {
-        "rapida" => "Rápida · 480 px · 2 fps",
-        "alta" => "Alta · 854 px · 6 fps",
-        _ => "Equilibrada · 640 px · 4 fps",
-    }
-}
 
 struct Download {
     name: String,
     rx: Receiver<DlMsg>,
     notice_id: u64,
+    cancel: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2214,6 +2341,13 @@ impl NoticeKind {
     }
 }
 
+#[derive(Clone, PartialEq)]
+enum NoticeCancel {
+    Worker,
+    Demucs,
+    Download(String),
+}
+
 struct Notice {
     id: u64,
     title: String,
@@ -2221,6 +2355,7 @@ struct Notice {
     kind: NoticeKind,
     progress: Option<f32>,
     active: bool,
+    cancel: Option<NoticeCancel>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2311,6 +2446,7 @@ struct App {
     demucs_step: String,
     whisper_inspect: Option<String>,
     inspector_toggle: Option<bool>,
+    text_edit_start: Option<(usize, String)>,
     speed: f64,
     volume: f32,
     muted: bool,
@@ -2329,6 +2465,9 @@ struct App {
     downloads: Vec<Download>,
     model_notice: Option<u64>,
     inline_model_download: Option<String>,
+    worker_cancel: Option<Arc<AtomicBool>>,
+    worker_notice: Option<u64>,
+    demucs_cancel: Option<Arc<AtomicBool>>,
     clipboard_cue: Option<SrtCue>,
     video: Option<PathBuf>,
     video_frames: Vec<(f64, PathBuf)>,
@@ -2398,6 +2537,7 @@ impl Default for App {
             demucs_step: String::new(),
             whisper_inspect: None,
             inspector_toggle: None,
+            text_edit_start: None,
             speed: 1.0,
             volume: 0.9,
             muted: false,
@@ -2416,6 +2556,9 @@ impl Default for App {
             downloads: Vec::new(),
             model_notice: None,
             inline_model_download: None,
+            worker_cancel: None,
+            worker_notice: None,
+            demucs_cancel: None,
             clipboard_cue: None,
             video: None,
             video_frames: Vec::new(),
@@ -2520,57 +2663,69 @@ impl App {
         }
     }
 
-    fn player_volume_speed(&mut self, ui: &mut egui::Ui, has_audio: bool) {
-        let volume_enabled = has_audio && !self.running();
-        if speaker_button(ui, self.muted, volume_enabled)
-            .on_hover_text("Silenciar / activar sonido")
+    fn player_speed_button(&mut self, ui: &mut egui::Ui, has_audio: bool) {
+        let enabled = has_audio && !self.running();
+        let speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+        ui.add_enabled_ui(enabled, |ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("{:.2}×", self.speed))
+                            .size(11.0)
+                            .color(muted()),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::new(1.0, border()))
+                    .corner_radius(CornerRadius::same(9))
+                    .min_size(egui::vec2(0.0, 26.0)),
+                )
+                .on_hover_text("Velocidad de reproducción (clic para cambiar)")
+                .clicked()
+            {
+                let idx = speeds
+                    .iter()
+                    .position(|sp| (*sp - self.speed).abs() < 0.01)
+                    .unwrap_or(2);
+                self.speed = speeds[(idx + 1) % speeds.len()];
+                if let Some(pl) = &self.player {
+                    pl.set_speed(self.speed);
+                }
+            }
+        });
+    }
+
+    fn player_volume_controls(&mut self, ui: &mut egui::Ui, has_audio: bool, width: f32) {
+        let enabled = has_audio && !self.running();
+        let muted_icon = self.muted || self.volume <= 0.001;
+        if speaker_button(ui, muted_icon, enabled)
+            .on_hover_text(if self.muted {
+                "Activar sonido"
+            } else {
+                "Silenciar"
+            })
             .clicked()
         {
             self.muted = !self.muted;
+            if !self.muted && self.volume <= 0.001 {
+                self.volume = 0.9;
+            }
             self.apply_volume();
         }
-        ui.add_enabled_ui(volume_enabled, |ui| {
-            let before = self.volume;
-            ui.add_sized(
-                [72.0, 18.0],
-                egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false),
-            );
-            if (self.volume - before).abs() > f32::EPSILON {
-                if self.muted && self.volume > 0.0 {
-                    self.muted = false;
-                }
-                self.apply_volume();
+        let pct_w = 40.0;
+        let slider_w = (width - 30.0 - pct_w - 12.0).clamp(52.0, 170.0);
+        if volume_slider(ui, &mut self.volume, slider_w, enabled) {
+            if self.volume > 0.001 {
+                self.muted = false;
             }
-        });
-        let speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new(format!("Vel. {:.2}×", self.speed))
-                        .size(11.0)
-                        .color(muted()),
-                )
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0, border()))
-                .corner_radius(CornerRadius::same(9)),
-            )
-            .on_hover_text("Velocidad de reproducción")
-            .clicked()
-        {
-            let idx = speeds
-                .iter()
-                .position(|sp| (*sp - self.speed).abs() < 0.01)
-                .unwrap_or(2);
-            self.speed = speeds[(idx + 1) % speeds.len()];
-            if let Some(pl) = &self.player {
-                pl.set_speed(self.speed);
-            }
+            self.apply_volume();
         }
-    }
-
-    fn player_right_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, has_audio: bool) {
-        self.player_fullscreen_button(ui, ctx);
-        self.player_volume_speed(ui, has_audio);
+        let shown = if self.muted { 0.0 } else { self.volume };
+        ui.label(
+            RichText::new(format!("{:.0}%", shown * 100.0))
+                .size(10.0)
+                .monospace()
+                .color(muted()),
+        );
     }
 
     fn default_export_dir(&self) -> PathBuf {
@@ -2762,46 +2917,6 @@ impl App {
             ui,
             "Repetir el subtítulo seleccionado",
             &mut self.loop_enabled,
-        );
-        ui.add_space(12.0);
-        settings_divider(ui);
-        ui.add_space(10.0);
-        section_label(ui, "VISTA PREVIA DE VIDEO");
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(
-                "Los editores usan una copia liviana (proxy) para que la vista previa sea fluida; tu video original no se toca. Más liviana = menos CPU y arranque más rápido.",
-            )
-            .size(10.5)
-            .color(dim()),
-        );
-        ui.add_space(8.0);
-        field_label(ui, "CALIDAD DE LA VISTA PREVIA");
-        egui::ComboBox::from_id_salt("video-preview-quality")
-            .selected_text(
-                RichText::new(video_preview_label(&self.settings.video_preview))
-                    .size(12.5)
-                    .color(text()),
-            )
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                for id in ["rapida", "equilibrada", "alta"] {
-                    if ui
-                        .selectable_label(
-                            self.settings.video_preview == id,
-                            video_preview_label(id),
-                        )
-                        .clicked()
-                    {
-                        self.settings.video_preview = id.to_string();
-                    }
-                }
-            });
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("Se aplica al instante al video abierto (vuelve a generar la vista previa).")
-                .size(10.5)
-                .color(dim()),
         );
     }
 
@@ -4448,16 +4563,19 @@ impl App {
                     self.project = Some(p.clone());
                     self.srt_source = p.srt_source.as_ref().map(PathBuf::from);
                     self.path = self.srt_source.clone();
-                    if let Some(audio) = &p.audio {
-                        if Path::new(audio).exists() {
-                            self.open_audio(PathBuf::from(audio));
-                        }
-                    }
-                    if let Some(video) = &p.video {
-                        if Path::new(video).exists() {
-                            self.video = Some(PathBuf::from(video));
-                            self.start_video_frames(PathBuf::from(video));
-                        }
+                    // El video no se usa para vista previa: si el proyecto tiene
+                    // audio se usa ese; si sólo hay video, se decodifica su audio.
+                    self.video = None;
+                    self.video_frames.clear();
+                    self.video_texture = None;
+                    self.video_extracting = false;
+                    let media_path = p
+                        .audio
+                        .as_ref()
+                        .filter(|a| Path::new(a).exists())
+                        .or_else(|| p.video.as_ref().filter(|v| Path::new(v).exists()));
+                    if let Some(media) = media_path {
+                        self.open_audio(PathBuf::from(media));
                     }
                     self.status = format!("Proyecto abierto: {}", p.name);
                 }
@@ -4467,6 +4585,7 @@ impl App {
         }
     }
 
+    #[allow(dead_code)]
     fn start_video_frames(&mut self, path: PathBuf) {
         if let Some((_, old)) = self.video_frames.first()
             && let Some(dir) = old.parent()
@@ -4619,32 +4738,22 @@ impl App {
         }
     }
 
+    /// Elige el audio del proyecto. Si es un video, se usa su pista de audio
+    /// (sin vista previa de video).
     fn open_media(&mut self, path: PathBuf) {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_lowercase())
-            .unwrap_or_default();
-        let is_video = matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "avi");
-        if is_video {
-            let old_video = self.video.clone();
-            let audio_is_separate = self
-                .audio
-                .as_ref()
-                .zip(old_video.as_ref())
-                .map(|(a, v)| a != v)
-                .unwrap_or(self.audio.is_some());
-            self.video = Some(path.clone());
-            self.start_video_frames(path.clone());
-            if let Some(proj) = &mut self.project {
-                proj.video = Some(path.to_string_lossy().to_string());
-            }
-            if !audio_is_separate {
-                self.open_audio(path);
-            }
-        } else {
-            // El audio se puede cambiar sin perder el video de vista previa.
-            self.open_audio(path);
+        if let Some((_, old)) = self.video_frames.first()
+            && let Some(dir) = old.parent()
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        self.video = None;
+        self.video_frames.clear();
+        self.video_texture = None;
+        self.video_error = None;
+        self.video_extracting = false;
+        self.open_audio(path);
+        if let Some(proj) = &mut self.project {
+            proj.video = None;
         }
         self.save_project_now();
     }
@@ -4690,6 +4799,11 @@ impl App {
         self.duration = 0.0;
         self.zoom = 1.0;
         self.tl_start = 0.0;
+        if let Some((dur, peaks)) = load_peaks_cache(&path) {
+            self.duration = dur;
+            self.peaks = peaks;
+            self.zoom = (self.duration as f32 / 45.0).clamp(1.0, 8.0);
+        }
         self.status = format!("Decodificando audio: {}", path.display());
         self.stage = "Decodificando audio…".to_string();
         if let Some(proj) = &mut self.project {
@@ -4713,6 +4827,11 @@ impl App {
         self.tl_start = 0.0;
         let samples = Arc::new(samples);
         self.local_pos = 0.0;
+        self.samples = Some(samples.clone());
+        self.peaks = peaks.clone();
+        if let Some(audio) = &self.audio {
+            save_peaks_cache(audio, self.duration, &peaks);
+        }
         match Player::new(samples.as_ref().clone(), 16_000) {
             Ok(player) => {
                 if self.loop_enabled {
@@ -4755,6 +4874,7 @@ impl App {
                 self.tl_start = (s - span * 0.5).clamp(0.0, (self.duration - span).max(0.0));
             }
         }
+        self.sync_selection_to_playhead();
     }
 
     fn is_playing(&self) -> bool {
@@ -4852,6 +4972,27 @@ impl App {
         }
     }
 
+    fn cue_index_at(&self, seconds: f64) -> Option<usize> {
+        let p = seconds * 1000.0;
+        self.srt
+            .as_ref()?
+            .cues
+            .iter()
+            .position(|c| p >= c.start_ms as f64 && p <= c.end_ms as f64)
+    }
+
+    /// Mantiene seleccionado el cue que está bajo el cabezal.
+    fn sync_selection_to_playhead(&mut self) {
+        if let Some(idx) = self.cue_index_at(self.playhead()) {
+            if self.selected != Some(idx) {
+                self.selected = Some(idx);
+                self.refresh_loop();
+                self.list_scroll = Some(idx);
+            }
+            self.refresh_loop();
+        }
+    }
+
     fn jump_cue(&mut self, forward: bool) {
         let Some(srt) = &self.srt else { return };
         let pos_ms = (self.playhead() * 1000.0).round() as i64;
@@ -4946,6 +5087,23 @@ impl App {
         let model = self.whisper_model();
         let separate = self.separate_vocals && self.has_demucs && !cloud;
         let demucs_cmd = self.demucs_cmd.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.worker_cancel = Some(cancel.clone());
+        let notice_title = if cloud {
+            "Transcribiendo con Groq…"
+        } else if lyrics.is_some() {
+            "Alineando la letra con Whisper…"
+        } else {
+            "Transcribiendo con Whisper…"
+        };
+        let wid = self.notify(
+            notice_title,
+            "Podés cancelar desde acá o desde notificaciones.".to_string(),
+            NoticeKind::Info,
+            Some(0.0),
+        );
+        self.worker_notice = Some(wid);
+        self.set_notice_cancel(wid, NoticeCancel::Worker);
         if !cloud && sincro::whisper::installed_model_bytes(&model).is_none() {
             self.inline_model_download = Some(model.clone());
             let has_notice = self
@@ -4966,6 +5124,7 @@ impl App {
             let tx_progress = tx.clone();
             let tx_send = tx.clone();
             let tx_whisper = tx.clone();
+            let cancel_thread = cancel.clone();
             let send = move |p: f32, s: &str| {
                 let _ = tx_send.send(Msg::Progress(p, s.to_string()));
             };
@@ -4984,20 +5143,7 @@ impl App {
                     send(0.04, "Separando voz con Demucs…");
                     let out_dir =
                         std::env::temp_dir().join(format!("sincro-demucs-{}", std::process::id()));
-                    let status = if demucs_cmd.is_empty() {
-                        return Err("Demucs no está instalado".to_string());
-                    } else {
-                        let mut cmd = std::process::Command::new(&demucs_cmd[0]);
-                        cmd.args(&demucs_cmd[1..])
-                            .args(["--two-stems", "vocals", "-n", "htdemucs", "-o"])
-                            .arg(&out_dir)
-                            .arg(&audio)
-                            .status()
-                    }
-                    .map_err(|e| format!("no se pudo ejecutar demucs: {e}"))?;
-                    if !status.success() {
-                        return Err("Demucs falló al separar la voz".to_string());
-                    }
+                    run_demucs_cancellable(&demucs_cmd, &out_dir, &audio, &cancel_thread)?;
                     let stem = audio
                         .file_stem()
                         .and_then(|s| s.to_str())
@@ -5008,17 +5154,24 @@ impl App {
                 } else {
                     load_mono_16k(&audio)?
                 };
+                if cancel_thread.load(Ordering::Relaxed) {
+                    return Err("Cancelado".to_string());
+                }
                 send(0.05, "Preparando modelo de Whisper…");
-                let model_path = ensure_model(&model, |done, total| {
-                    let p = match total {
-                        Some(total) if total > 0 => 0.05 + 0.10 * (done as f32 / total as f32),
-                        _ => 0.10,
-                    };
-                    let _ = tx_whisper.clone().send(Msg::Progress(
-                        p,
-                        format!("Descargando modelo… {:.0} MB", done as f32 / 1_048_576.0),
-                    ));
-                })?;
+                let model_path = sincro::whisper::ensure_model_cancellable(
+                    &model,
+                    |done, total| {
+                        let p = match total {
+                            Some(total) if total > 0 => 0.05 + 0.10 * (done as f32 / total as f32),
+                            _ => 0.10,
+                        };
+                        let _ = tx_whisper.clone().send(Msg::Progress(
+                            p,
+                            format!("Descargando modelo… {:.0} MB", done as f32 / 1_048_576.0),
+                        ));
+                    },
+                    &cancel_thread,
+                )?;
                 send(0.16, "Transcribiendo con Whisper…");
                 let words = transcribe_words(
                     &samples,
@@ -5034,6 +5187,7 @@ impl App {
                         }
                     }),
                     lyrics.as_deref(),
+                    cancel_thread.clone(),
                 )?;
                 if let Some(text) = lyrics {
                     send(0.85, "Alineando la letra…");
@@ -5077,10 +5231,21 @@ impl App {
         }
         let separate = self.separate_vocals && self.has_demucs;
         let demucs_cmd = self.demucs_cmd.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.worker_cancel = Some(cancel.clone());
+        let wid = self.notify(
+            "Alineando con Whisper…",
+            "Podés cancelar desde acá o desde notificaciones.".to_string(),
+            NoticeKind::Info,
+            Some(0.0),
+        );
+        self.worker_notice = Some(wid);
+        self.set_notice_cancel(wid, NoticeCancel::Worker);
         std::thread::spawn(move || {
             let tx_progress = tx.clone();
             let tx_send = tx.clone();
             let tx_whisper = tx.clone();
+            let cancel_thread = cancel.clone();
             let send = move |p: f32, s: &str| {
                 let _ = tx_send.send(Msg::Progress(p, s.to_string()));
             };
@@ -5089,20 +5254,7 @@ impl App {
                     send(0.04, "Separando voz con Demucs…");
                     let out_dir =
                         std::env::temp_dir().join(format!("sincro-demucs-{}", std::process::id()));
-                    let status = if demucs_cmd.is_empty() {
-                        return Err("Demucs no está instalado".to_string());
-                    } else {
-                        let mut cmd = std::process::Command::new(&demucs_cmd[0]);
-                        cmd.args(&demucs_cmd[1..])
-                            .args(["--two-stems", "vocals", "-n", "htdemucs", "-o"])
-                            .arg(&out_dir)
-                            .arg(&audio)
-                            .status()
-                    }
-                    .map_err(|e| format!("no se pudo ejecutar demucs: {e}"))?;
-                    if !status.success() {
-                        return Err("Demucs falló al separar la voz".to_string());
-                    }
+                    run_demucs_cancellable(&demucs_cmd, &out_dir, &audio, &cancel_thread)?;
                     let stem = audio
                         .file_stem()
                         .and_then(|s| s.to_str())
@@ -5113,17 +5265,24 @@ impl App {
                 } else {
                     load_mono_16k(&audio)?
                 };
+                if cancel_thread.load(Ordering::Relaxed) {
+                    return Err("Cancelado".to_string());
+                }
                 send(0.05, "Preparando modelo de Whisper…");
-                let model_path = ensure_model(&model, |done, total| {
-                    let p = match total {
-                        Some(total) if total > 0 => 0.05 + 0.10 * (done as f32 / total as f32),
-                        _ => 0.10,
-                    };
-                    let _ = tx_whisper.clone().send(Msg::Progress(
-                        p,
-                        format!("Descargando modelo… {:.0} MB", done as f32 / 1_048_576.0),
-                    ));
-                })?;
+                let model_path = sincro::whisper::ensure_model_cancellable(
+                    &model,
+                    |done, total| {
+                        let p = match total {
+                            Some(total) if total > 0 => 0.05 + 0.10 * (done as f32 / total as f32),
+                            _ => 0.10,
+                        };
+                        let _ = tx_whisper.clone().send(Msg::Progress(
+                            p,
+                            format!("Descargando modelo… {:.0} MB", done as f32 / 1_048_576.0),
+                        ));
+                    },
+                    &cancel_thread,
+                )?;
                 send(0.16, "Transcribiendo con Whisper…");
                 let mut whisper_words = transcribe_words(
                     &samples,
@@ -5137,6 +5296,7 @@ impl App {
                         }
                     }),
                     None,
+                    cancel_thread.clone(),
                 )?;
                 if whisper_words.is_empty() {
                     send(
@@ -5161,6 +5321,7 @@ impl App {
                             }
                         }),
                         Some(&lyrics),
+                        cancel_thread.clone(),
                     )?;
                 }
                 send(0.80, "Alineando subtítulos…");
@@ -5336,6 +5497,7 @@ impl App {
             kind,
             progress,
             active: progress.is_some(),
+            cancel: None,
         });
         id
     }
@@ -5368,6 +5530,58 @@ impl App {
         }
     }
 
+    fn set_notice_cancel(&mut self, id: u64, cancel: NoticeCancel) {
+        if let Some(n) = self.notices.iter_mut().find(|n| n.id == id) {
+            n.cancel = Some(cancel);
+        }
+    }
+
+    fn cancel_worker(&mut self) {
+        if let Some(c) = self.worker_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if self.rx.take().is_some() {
+            self.progress = 0.0;
+            self.stage.clear();
+            self.inline_model_download = None;
+            self.status = "Proceso cancelado".to_string();
+            if let Some(id) = self.worker_notice.take() {
+                self.update_notice(
+                    id,
+                    Some("Proceso cancelado".to_string()),
+                    None,
+                    Some(NoticeKind::Warn),
+                    Some(None),
+                    Some(false),
+                );
+            }
+            if let Some(id) = self.model_notice.take() {
+                self.update_notice(
+                    id,
+                    Some("Proceso cancelado".to_string()),
+                    None,
+                    Some(NoticeKind::Warn),
+                    Some(None),
+                    Some(false),
+                );
+            }
+        }
+    }
+
+    fn cancel_demucs(&mut self) {
+        if let Some(c) = &self.demucs_cancel {
+            c.store(true, Ordering::Relaxed);
+            self.status = "Cancelando instalación de Demucs…".to_string();
+        }
+    }
+
+    fn cancel_download(&mut self, name: &str) {
+        if let Some(d) = self.downloads.iter().find(|d| d.name == name) {
+            d.cancel.store(true, Ordering::Relaxed);
+            self.status = format!("Cancelando descarga de {name}…");
+        }
+    }
+
     fn start_download(&mut self, name: &str) {
         if self.downloads.iter().any(|d| d.name == name) {
             return;
@@ -5383,15 +5597,22 @@ impl App {
             NoticeKind::Info,
             Some(0.0),
         );
+        self.set_notice_cancel(notice_id, NoticeCancel::Download(model.clone()));
+        let cancel = Arc::new(AtomicBool::new(false));
         self.downloads.push(Download {
             name: model.clone(),
             rx,
             notice_id,
+            cancel: cancel.clone(),
         });
         std::thread::spawn(move || {
-            let result = ensure_model(&model, |done, total| {
-                let _ = tx.send(DlMsg::Progress(Some(done), total));
-            });
+            let result = sincro::whisper::ensure_model_cancellable(
+                &model,
+                |done, total| {
+                    let _ = tx.send(DlMsg::Progress(Some(done), total));
+                },
+                &cancel,
+            );
             let _ = tx.send(DlMsg::Done(result));
         });
     }
@@ -5410,11 +5631,14 @@ impl App {
             Some(0.0),
         );
         self.demucs_notice = Some(id);
+        self.set_notice_cancel(id, NoticeCancel::Demucs);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.demucs_cancel = Some(cancel.clone());
         std::thread::spawn(move || {
             let report = |text: &str, p: Option<f32>| {
                 let _ = tx.send(DemucsMsg::Step(text.to_string(), p));
             };
-            let res = sincro::system::install_demucs(&report);
+            let res = sincro::system::install_demucs(&report, &cancel);
             let _ = tx.send(DemucsMsg::Done(res));
         });
     }
@@ -5438,6 +5662,7 @@ impl App {
                     }
                 }
                 Ok(DemucsMsg::Done(Ok(()))) => {
+                    self.demucs_cancel = None;
                     self.demucs_cmd = sincro::system::demucs_command();
                     self.has_demucs = !self.demucs_cmd.is_empty();
                     self.demucs_step.clear();
@@ -5462,16 +5687,33 @@ impl App {
                 }
                 Ok(DemucsMsg::Done(Err(err))) => {
                     self.demucs_step.clear();
-                    self.status = format!("No se pudo instalar Demucs: {err}");
+                    self.demucs_cancel = None;
+                    let cancelled = err.to_lowercase().contains("cancelad");
+                    self.status = if cancelled {
+                        "Instalación de Demucs cancelada".to_string()
+                    } else {
+                        format!("No se pudo instalar Demucs: {err}")
+                    };
                     if let Some(id) = self.demucs_notice.take() {
-                        self.update_notice(
-                            id,
-                            Some("Error instalando Demucs".to_string()),
-                            Some(err),
-                            Some(NoticeKind::Error),
-                            Some(None),
-                            Some(false),
-                        );
+                        if cancelled {
+                            self.update_notice(
+                                id,
+                                Some("Instalación cancelada".to_string()),
+                                None,
+                                Some(NoticeKind::Warn),
+                                Some(None),
+                                Some(false),
+                            );
+                        } else {
+                            self.update_notice(
+                                id,
+                                Some("Error instalando Demucs".to_string()),
+                                Some(err),
+                                Some(NoticeKind::Error),
+                                Some(None),
+                                Some(false),
+                            );
+                        }
                     }
                     self.demucs_rx = None;
                     return;
@@ -5518,6 +5760,7 @@ impl App {
             }
             let notice_id = self.downloads[i].notice_id;
             let name = self.downloads[i].name.clone();
+            let cancelled_flag = self.downloads[i].cancel.load(Ordering::Relaxed);
             if let Some((done, total)) = last {
                 let detail = match total {
                     Some(t) if t > 0 => format!(
@@ -5544,15 +5787,27 @@ impl App {
                         );
                     }
                     Err(err) => {
-                        self.status = format!("No se pudo descargar {name}: {err}");
-                        self.update_notice(
-                            notice_id,
-                            Some(format!("Error descargando {name}")),
-                            Some(err),
-                            Some(NoticeKind::Error),
-                            Some(None),
-                            Some(false),
-                        );
+                        if cancelled_flag || err.to_lowercase().contains("cancelad") {
+                            self.status = format!("Descarga de {name} cancelada");
+                            self.update_notice(
+                                notice_id,
+                                Some("Descarga cancelada".to_string()),
+                                Some(name.clone()),
+                                Some(NoticeKind::Warn),
+                                Some(None),
+                                Some(false),
+                            );
+                        } else {
+                            self.status = format!("No se pudo descargar {name}: {err}");
+                            self.update_notice(
+                                notice_id,
+                                Some(format!("Error descargando {name}")),
+                                Some(err),
+                                Some(NoticeKind::Error),
+                                Some(None),
+                                Some(false),
+                            );
+                        }
                     }
                 }
                 self.downloads.remove(i);
@@ -5689,6 +5944,16 @@ impl App {
                         }
                         self.inline_model_download = None;
                     }
+                    if let Some(id) = self.worker_notice {
+                        self.update_notice(
+                            id,
+                            None,
+                            Some(stage.clone()),
+                            None,
+                            Some(Some(p)),
+                            Some(true),
+                        );
+                    }
                     self.progress = p;
                     self.stage = stage;
                 }
@@ -5707,7 +5972,39 @@ impl App {
                 }
                 Msg::Done(result) => {
                     done = true;
+                    self.worker_cancel = None;
                     let was_downloading = self.inline_model_download.take().is_some();
+                    match &*result {
+                        Ok((srt, _)) => {
+                            if let Some(id) = self.worker_notice.take() {
+                                self.update_notice(
+                                    id,
+                                    Some("Alineación lista".to_string()),
+                                    Some(format!("{} subtítulos", srt.cues.len())),
+                                    Some(NoticeKind::Ok),
+                                    Some(None),
+                                    Some(false),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let cancelled = err == "Cancelado";
+                            if let Some(id) = self.worker_notice.take() {
+                                self.update_notice(
+                                    id,
+                                    Some(if cancelled {
+                                        "Alineación cancelada".to_string()
+                                    } else {
+                                        "Error al alinear".to_string()
+                                    }),
+                                    if cancelled { None } else { Some(err.clone()) },
+                                    Some(if cancelled { NoticeKind::Warn } else { NoticeKind::Error }),
+                                    Some(None),
+                                    Some(false),
+                                );
+                            }
+                        }
+                    }
                     match *result {
                         Ok((srt, stats)) => {
                             if let Some(id) = self.model_notice.take() {
@@ -5752,7 +6049,39 @@ impl App {
                 }
                 Msg::SrtReady(result) => {
                     done = true;
+                    self.worker_cancel = None;
                     let was_downloading = self.inline_model_download.take().is_some();
+                    match &*result {
+                        Ok(srt) => {
+                            if let Some(id) = self.worker_notice.take() {
+                                self.update_notice(
+                                    id,
+                                    Some("Transcripción lista".to_string()),
+                                    Some(format!("{} subtítulos", srt.cues.len())),
+                                    Some(NoticeKind::Ok),
+                                    Some(None),
+                                    Some(false),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let cancelled = err == "Cancelado";
+                            if let Some(id) = self.worker_notice.take() {
+                                self.update_notice(
+                                    id,
+                                    Some(if cancelled {
+                                        "Transcripción cancelada".to_string()
+                                    } else {
+                                        "Error en Whisper local".to_string()
+                                    }),
+                                    if cancelled { None } else { Some(err.clone()) },
+                                    Some(if cancelled { NoticeKind::Warn } else { NoticeKind::Error }),
+                                    Some(None),
+                                    Some(false),
+                                );
+                            }
+                        }
+                    }
                     match *result {
                         Ok(srt) => {
                             if let Some(id) = self.model_notice.take() {
@@ -5823,6 +6152,17 @@ impl App {
             self.progress = 0.0;
             self.stage.clear();
             self.inline_model_download = None;
+            self.worker_cancel = None;
+            if let Some(id) = self.worker_notice.take() {
+                self.update_notice(
+                    id,
+                    Some("Proceso interrumpido".to_string()),
+                    None,
+                    Some(NoticeKind::Warn),
+                    Some(None),
+                    Some(false),
+                );
+            }
         } else {
             self.rx = Some(rx);
             ctx.request_repaint_after(Duration::from_millis(80));
@@ -6115,6 +6455,7 @@ impl eframe::App for App {
             });
 
         // ---------------- Bottom status ----------------
+        let mut cancel_worker_clicked = false;
         egui::Panel::bottom("status")
             .frame(
                 egui::Frame::new()
@@ -6136,6 +6477,12 @@ impl eframe::App for App {
                                 .size(12.0)
                                 .color(muted()),
                         );
+                        if mini_button(ui, "Cancelar")
+                            .on_hover_text("Cancelar este proceso")
+                            .clicked()
+                        {
+                            cancel_worker_clicked = true;
+                        }
                     });
                 }
                 ui.horizontal(|ui| {
@@ -6146,10 +6493,10 @@ impl eframe::App for App {
                     } else {
                         dim()
                     }));
-                    let status_text = if let Some(proj) = &self.project {
-                        format!("Proyecto abierto: {}", proj.name)
-                    } else {
-                        self.status.clone()
+                    let status_text = match (&self.project, self.status.trim()) {
+                        (Some(proj), "") => format!("Proyecto abierto: {}", proj.name),
+                        (Some(proj), st) => format!("Proyecto abierto: {} · {st}", proj.name),
+                        (None, st) => st.to_string(),
                     };
                     ui.label(RichText::new(status_text).size(12.0).color(muted()));
                     if let Some(audio) = &self.audio {
@@ -6163,13 +6510,15 @@ impl eframe::App for App {
                     }
                 });
             });
+        if cancel_worker_clicked {
+            self.cancel_worker();
+        }
 
         // ---------------- Right inspector ----------------
         let auto_inspector = ctx.content_rect().width() >= 1180.0;
         let inspector_visible = self.inspector_toggle.unwrap_or(auto_inspector);
         let mut pick_srt = false;
         let mut pick_audio = false;
-        let mut pick_video = false;
         let mut do_split = false;
         let mut do_merge = false;
         let mut do_delete = false;
@@ -6377,7 +6726,7 @@ impl eframe::App for App {
                                     .truncate(),
                             );
                             if mini_button(ui, "Cambiar…")
-                                .on_hover_text("Elegir otro archivo .srt (se conservan tu audio y video)")
+                                .on_hover_text("Elegir otro archivo .srt (se conserva el audio)")
                                 .clicked()
                             {
                                 pick_srt = true;
@@ -6385,19 +6734,15 @@ impl eframe::App for App {
                         });
                     }
                     ui.add_space(6.0);
-                    // Audio
+                    // Audio (o video usado por su audio)
                     {
-                        let audio_same_as_video = self.audio.is_some() && self.audio == self.video;
-                        let label = if audio_same_as_video {
-                            "Audio del video".to_string()
-                        } else {
-                            self.audio
-                                .as_ref()
-                                .and_then(|p| p.file_name())
-                                .and_then(|n| n.to_str())
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| "Sin audio".to_string())
-                        };
+                        let label = self
+                            .audio
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "Sin audio".to_string());
                         let has = self.audio.is_some();
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
@@ -6413,48 +6758,16 @@ impl eframe::App for App {
                                 .truncate(),
                             );
                             if mini_button(ui, if has { "Cambiar…" } else { "Elegir…" })
-                                .on_hover_text("Este es el audio que se escucha, se usa en la línea de tiempo, para alinear y transcribir. Si no elegís uno, se usa el audio del video.")
+                                .on_hover_text("Audio para reproducir, línea de tiempo, alinear y transcribir. Si elegís un video, se usa su audio.")
                                 .clicked()
                             {
                                 pick_audio = true;
                             }
                         });
                     }
-                    ui.add_space(6.0);
-                    // Video
-                    {
-                        let has = self.video.is_some();
-                        let label = self
-                            .video
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .and_then(|n| n.to_str())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| "Sin video".to_string());
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            file_badge(ui, "VID", Color32::from_rgb(251, 191, 36));
-                            let label_w = (ui.available_width() - 84.0).max(50.0);
-                            ui.add_sized(
-                                [label_w, 18.0],
-                                egui::Label::new(
-                                    RichText::new(label)
-                                        .size(10.5)
-                                        .color(if has { text() } else { dim() }),
-                                )
-                                .truncate(),
-                            );
-                            if mini_button(ui, if has { "Cambiar…" } else { "Elegir…" })
-                                .on_hover_text("El video se usa solo para la vista previa (cuadros sincronizados). El sonido sale del audio de arriba.")
-                                .clicked()
-                            {
-                                pick_video = true;
-                            }
-                        });
-                    }
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("Podés combinar cualquier audio con cualquier video y cambiar el SRT; se guarda solo.")
+                        RichText::new("Si elegís un video se usa su audio para editar los subtítulos (Sincro ya no muestra vista previa de video). Se guarda solo.")
                             .size(10.0)
                             .color(dim()),
                     );
@@ -6498,16 +6811,11 @@ impl eframe::App for App {
         }
         if pick_audio
             && let Some(path) = rfd::FileDialog::new()
-                .set_title("Elegir audio")
-                .add_filter("Audio", &["wav", "mp3", "flac", "ogg", "m4a"])
-                .pick_file()
-        {
-            self.open_media(path);
-        }
-        if pick_video
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("Elegir video")
-                .add_filter("Video", &["mp4", "mkv", "webm", "mov", "avi"])
+                .set_title("Elegir audio o video")
+                .add_filter(
+                    "Audio o video",
+                    &["wav", "mp3", "flac", "ogg", "m4a", "mp4", "mkv", "webm", "mov", "avi"],
+                )
                 .pick_file()
         {
             self.open_media(path);
@@ -6762,19 +7070,16 @@ impl eframe::App for App {
                                         self.open_srt(path);
                                     }
                                 }
-                                if ui.button("Elegir audio…").clicked() {
+                                if ui.button("Elegir audio o video…").clicked() {
                                     ui.close();
                                     if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("Audio", &["wav", "mp3", "flac", "ogg", "m4a"])
-                                        .pick_file()
-                                    {
-                                        self.open_media(path);
-                                    }
-                                }
-                                if ui.button("Elegir video…").clicked() {
-                                    ui.close();
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("Video", &["mp4", "mkv", "webm", "mov", "avi"])
+                                        .add_filter(
+                                            "Audio o video",
+                                            &[
+                                                "wav", "mp3", "flac", "ogg", "m4a", "mp4", "mkv",
+                                                "webm", "mov", "avi",
+                                            ],
+                                        )
                                         .pick_file()
                                     {
                                         self.open_media(path);
@@ -6840,6 +7145,17 @@ impl eframe::App for App {
                 ui.add_space(6.0);
 
                 let pos = self.playhead();
+                if self.is_playing()
+                    && self.drag.is_none()
+                    && !ctx.text_edit_focused()
+                    && self.selected != self.cue_index_at(pos)
+                {
+                    if let Some(idx) = self.cue_index_at(pos) {
+                        self.selected = Some(idx);
+                        self.refresh_loop();
+                        self.list_scroll = Some(idx);
+                    }
+                }
                 let active_text = {
                     let p = pos * 1000.0;
                     self.srt.as_ref().and_then(|s| {
@@ -6878,7 +7194,7 @@ impl eframe::App for App {
                     .unwrap_or_default();
 
                 let full_h = ui.available_height();
-                let row_h = (full_h - 24.0 - 260.0).clamp(200.0, 580.0);
+                let row_h = (full_h - 24.0 - 276.0).clamp(190.0, 566.0);
 
                 let mut cue_cmd: Option<u8> = None;
                 ui.horizontal_top(|ui| {
@@ -6908,26 +7224,12 @@ impl eframe::App for App {
                                             let max_preview_h = (row_h
                                                 - if compact_player { 190.0 } else { 152.0 })
                                             .max(110.0);
-                                            let preview_aspect = self
-                                                .video_texture
-                                                .as_ref()
-                                                .map(|(_, tex)| {
-                                                    let r = tex.resolution();
-                                                    r[0] as f32 / r[1].max(1) as f32
-                                                })
-                                                .unwrap_or(16.0 / 9.0);
-                                            let screen_h = if self.video.is_some() {
-                                                (preview_w / preview_aspect.max(0.3))
-                                                    .clamp(130.0, max_preview_h)
-                                            } else {
-                                                max_preview_h
-                                            };
+                                            let screen_h = max_preview_h;
                                             let (rect, preview_resp) = ui.allocate_exact_size(
                                                 egui::vec2(preview_w, screen_h),
                                                 Sense::click(),
                                             );
-                                            let has_media =
-                                                self.audio.is_some() || self.video.is_some();
+                                            let has_media = self.audio.is_some();
                                             let can_play = self.player.is_some();
                                             if preview_resp.hovered() && can_play {
                                                 ui.ctx()
@@ -7060,7 +7362,7 @@ impl eframe::App for App {
                                                 painter.text(
                                                     egui::pos2(rect.center().x, cy),
                                                     Align2::CENTER_CENTER,
-                                                    "Sin audio ni video",
+                                                    "Sin audio",
                                                     bold(14.0),
                                                     text(),
                                                 );
@@ -7073,62 +7375,15 @@ impl eframe::App for App {
                                                 );
                                             }
 
-                                            if self.video.is_some()
-                                                && !self.video_extracting
-                                                && !self.video_frames.is_empty()
-                                                && self.video_preview_fps > 0.0
-                                            {
-                                                let vlen = self.video_frames.len() as f64
-                                                    / self.video_preview_fps.max(0.1);
-                                                if pos > vlen {
-                                                    painter.rect_filled(
-                                                        rect,
-                                                        CornerRadius::same(12),
-                                                        Color32::from_rgba_unmultiplied(8, 10, 18, 205),
-                                                    );
-                                                    let label = format!(
-                                                        "Fin del video · dura {} · sigue el audio",
-                                                        ms_to_timestamp((vlen * 1000.0) as i64)
-                                                    );
-                                                    painter.text(
-                                                        rect.center(),
-                                                        Align2::CENTER_CENTER,
-                                                        label,
-                                                        FontId::proportional(12.5),
-                                                        text(),
-                                                    );
-                                                }
-                                            }
                                             if has_media {
-                                                let label = if let Some(v) = &self.video {
-                                                    let vlen = self.video_frames.len() as f64
-                                                        / self.video_preview_fps.max(0.1);
-                                                    let extra = if !self.video_extracting
-                                                        && !self.video_frames.is_empty()
-                                                    {
-                                                        format!(
-                                                            " · {}",
-                                                            ms_to_timestamp((vlen * 1000.0) as i64)
-                                                        )
-                                                    } else {
-                                                        String::new()
-                                                    };
-                                                    format!(
-                                                        "VIDEO · {}{extra}",
-                                                        v.file_name()
-                                                            .and_then(|n| n.to_str())
-                                                            .unwrap_or("")
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        "AUDIO · {}",
-                                                        self.audio
-                                                            .as_ref()
-                                                            .and_then(|a| a.file_name())
-                                                            .and_then(|n| n.to_str())
-                                                            .unwrap_or("")
-                                                    )
-                                                };
+                                                let label = format!(
+                                                    "AUDIO · {}",
+                                                    self.audio
+                                                        .as_ref()
+                                                        .and_then(|a| a.file_name())
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or("")
+                                                );
                                                 let clip = painter.with_clip_rect(rect.shrink(8.0));
                                                 let fitted = fit_text(
                                                     &clip,
@@ -7158,36 +7413,6 @@ impl eframe::App for App {
                                                     FontId::monospace(10.0),
                                                     Color32::from_rgb(254, 205, 211),
                                                 );
-                                                if self.video.is_some() {
-                                                    let note = match (&self.audio, &self.video) {
-                                                        (Some(a), Some(v)) if a == v => {
-                                                            "♪ audio del video".to_string()
-                                                        }
-                                                        (Some(a), _) => format!(
-                                                            "♪ audio: {}",
-                                                            a.file_name()
-                                                                .and_then(|n| n.to_str())
-                                                                .unwrap_or("")
-                                                        ),
-                                                        (None, _) => "♪ sin audio".to_string(),
-                                                    };
-                                                    let note = fit_text(
-                                                        &clip,
-                                                        &note,
-                                                        FontId::proportional(9.0),
-                                                        (rect.width() - 100.0).max(60.0),
-                                                    );
-                                                    painter.text(
-                                                        egui::pos2(
-                                                            rect.left() + 12.0,
-                                                            rect.top() + 28.0,
-                                                        ),
-                                                        Align2::LEFT_TOP,
-                                                        note,
-                                                        FontId::proportional(9.0),
-                                                        Color32::from_rgba_unmultiplied(238, 241, 248, 140),
-                                                    );
-                                                }
                                             }
 
                                             if let Some(text) = &active_text {
@@ -7277,7 +7502,7 @@ impl eframe::App for App {
                                                 );
                                             }
 
-                                            if self.audio.is_none() && self.video.is_none() {
+                                            if self.audio.is_none() {
                                                 let btn_rect = egui::Rect::from_center_size(
                                                     egui::pos2(
                                                         rect.center().x,
@@ -7312,17 +7537,6 @@ impl eframe::App for App {
                                                 self.open_media(path);
                                             }
 
-                                            if self.video.is_some() {
-                                                // Con video, el preview respeta su proporción:
-                                                // empujamos los controles al pie de la tarjeta.
-                                                let controls_est =
-                                                    if compact_player { 150.0 } else { 112.0 };
-                                                let spacer =
-                                                    (ui.available_height() - controls_est).max(0.0);
-                                                if spacer > 0.0 {
-                                                    ui.add_space(spacer);
-                                                }
-                                            }
                                             ui.add_space(8.0);
                                             // ---- barra de progreso con marcas de cues ----
                                             let dur = self.duration.max(0.001);
@@ -7405,6 +7619,8 @@ impl eframe::App for App {
                                                     ui.allocate_ui_with_layout(egui::vec2(side_w, 46.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                                         ui.set_width(side_w);
                                                         self.player_loop_button(ui, has_audio);
+                                                        ui.add_space(2.0);
+                                                        self.player_speed_button(ui, has_audio);
                                                     });
                                                     ui.allocate_ui_with_layout(egui::vec2(cluster_w, 46.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                                         ui.set_width(cluster_w);
@@ -7414,7 +7630,16 @@ impl eframe::App for App {
                                                     ui.allocate_ui_with_layout(egui::vec2(side_w, 46.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                                         ui.set_width(side_w);
                                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                            self.player_right_controls(ui, &ctx, has_audio);
+                                                            self.player_fullscreen_button(ui, &ctx);
+                                                            let vol_w = (side_w - 40.0).clamp(120.0, 220.0);
+                                                            ui.allocate_ui_with_layout(
+                                                                egui::vec2(vol_w, 34.0),
+                                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                                |ui| {
+                                                                    ui.set_width(vol_w);
+                                                                    self.player_volume_controls(ui, has_audio, vol_w);
+                                                                },
+                                                            );
                                                         });
                                                     });
                                                 });
@@ -7431,8 +7656,14 @@ impl eframe::App for App {
                                                 });
                                                 ui.add_space(6.0);
                                                 ui.horizontal(|ui| {
-                                                    ui.add_space(((total_w - 200.0) / 2.0).max(0.0));
-                                                    self.player_volume_speed(ui, has_audio);
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    let speed_w = 58.0;
+                                                    let vol_w = (total_w - speed_w - 28.0).clamp(140.0, 230.0);
+                                                    let content_w = speed_w + 10.0 + vol_w;
+                                                    ui.add_space(((total_w - content_w) / 2.0).max(0.0));
+                                                    self.player_speed_button(ui, has_audio);
+                                                    ui.add_space(4.0);
+                                                    self.player_volume_controls(ui, has_audio, vol_w);
                                                 });
                                             }
                                             ui.add_space(4.0);
@@ -7580,6 +7811,8 @@ impl eframe::App for App {
                                             let scroll_target = self.list_scroll.take();
                                             let mut list_seek: Option<f64> = None;
                                             let mut list_click_cue: Option<usize> = None;
+                                            let mut edit_focus_start: Option<(usize, String)> = None;
+                                            let mut text_edited = false;
                                             let Some(srt) = self.srt.as_mut() else {
                                                 return;
                                             };
@@ -7604,6 +7837,7 @@ impl eframe::App for App {
                                                         srt.cues.iter_mut().enumerate()
                                                     {
                                                         if !q.is_empty()
+                                                            && *selected != Some(i)
                                                             && !cue.text.to_lowercase().contains(&q)
                                                             && !ms_to_timestamp(cue.start_ms).contains(&q)
                                                         {
@@ -7648,7 +7882,7 @@ impl eframe::App for App {
                                                             ));
                                                         let frame_resp = frame.show(ui, |ui| {
                                                                 ui.set_width(ui.available_width());
-                                                                ui.horizontal(|ui| {
+                                                                let header_row = ui.horizontal(|ui| {
                                                                     ui.label(
                                                                         RichText::new(format!(
                                                                             "#{:03}  {} → {}",
@@ -7713,7 +7947,24 @@ impl eframe::App for App {
                                                                         },
                                                                     );
                                                                 });
-                                                                ui.add(
+                                                                let header_resp =
+                                                                    header_row.response.interact(Sense::click());
+                                                                if header_resp.hovered() {
+                                                                    ui.ctx().set_cursor_icon(
+                                                                        egui::CursorIcon::PointingHand,
+                                                                    );
+                                                                }
+                                                                if header_resp.clicked() {
+                                                                    list_click_cue = Some(i);
+                                                                }
+                                                                if header_resp.double_clicked() {
+                                                                    list_click_cue = Some(i);
+                                                                    list_seek = Some(
+                                                                        cue.start_ms as f64 / 1000.0,
+                                                                    );
+                                                                }
+                                                                let text_before = cue.text.clone();
+                                                                let text_resp = ui.add(
                                                                     egui::TextEdit::multiline(
                                                                         &mut cue.text,
                                                                     )
@@ -7724,13 +7975,34 @@ impl eframe::App for App {
                                                                     .font(egui::FontSelection::from(bold(12.5)))
                                                                     .frame(
                                                                         egui::Frame::new()
-                                                                            .fill(Color32::TRANSPARENT)
+                                                                            .fill(glass(transparent, 14, 18, 30, 170))
+                                                                            .stroke(Stroke::new(
+                                                                                1.0,
+                                                                                if is_selected { accent() } else { border() },
+                                                                            ))
+                                                                            .corner_radius(CornerRadius::same(8))
                                                                             .inner_margin(
-                                                                                egui::Margin::symmetric(0, 4),
+                                                                                egui::Margin::symmetric(8, 6),
                                                                             ),
                                                                     )
                                                                     .text_color(text()),
                                                                 );
+                                                                if text_resp.hovered() {
+                                                                    ui.ctx().set_cursor_icon(
+                                                                        egui::CursorIcon::Text,
+                                                                    );
+                                                                }
+                                                                if text_resp.gained_focus() {
+                                                                    edit_focus_start =
+                                                                        Some((i, text_before));
+                                                                    list_click_cue = Some(i);
+                                                                }
+                                                                if text_resp.clicked() {
+                                                                    list_click_cue = Some(i);
+                                                                }
+                                                                if text_resp.changed() {
+                                                                    text_edited = true;
+                                                                }
                                                                 if is_selected && !inspector_visible {
                                                                     ui.add_space(2.0);
                                                                     ui.horizontal(|ui| {
@@ -7755,30 +8027,12 @@ impl eframe::App for App {
                                                                 Some(egui::Align::Center),
                                                             );
                                                         }
-                                                        let resp =
-                                                            frame_resp.response.interact(Sense::click());
-                                                        if resp.hovered() {
-                                                            ui.ctx().set_cursor_icon(
-                                                                egui::CursorIcon::PointingHand,
-                                                            );
-                                                        }
-                                                        if resp.clicked() && *selected != Some(i) {
-                                                            *selected = Some(i);
-                                                            list_click_cue = Some(i);
-                                                        }
-                                                        if resp.double_clicked() {
-                                                            *selected = Some(i);
-                                                            list_click_cue = Some(i);
-                                                            list_seek = Some(
-                                                                cue.start_ms as f64 / 1000.0,
-                                                            );
-                                                        }
-                                                        if resp.clicked() && *selected != Some(i) {
-                                                            *selected = Some(i);
-                                                        }
                                                         ui.add_space(5.0);
                                                     }
                                                 });
+                                            if let Some(fs) = edit_focus_start {
+                                                self.text_edit_start = Some(fs);
+                                            }
                                             if let Some(i) = list_click_cue {
                                                 self.selected = Some(i);
                                                 self.refresh_loop();
@@ -7786,6 +8040,24 @@ impl eframe::App for App {
                                             }
                                             if let Some(t) = list_seek {
                                                 self.seek(t);
+                                            }
+                                            if text_edited {
+                                                if let Some((idx, prev)) =
+                                                    self.text_edit_start.take()
+                                                    && let Some(srt) = &self.srt
+                                                {
+                                                    let mut snap = srt.cues.clone();
+                                                    if let Some(c) = snap.get_mut(idx) {
+                                                        c.text = prev;
+                                                    }
+                                                    self.undo.push(snap);
+                                                    self.redo.clear();
+                                                }
+                                                if let Some(srt) = &self.srt {
+                                                    self.warnings = srt.validate();
+                                                }
+                                                self.save_project_now();
+                                                self.status = "Subtítulo editado".to_string();
                                             }
                                         });
                                     },
@@ -7866,7 +8138,7 @@ impl eframe::App for App {
                                 ui.add_space(4.0);
                                 if self.peaks.is_empty() {
                                     let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(ui.available_width(), 214.0),
+                                        egui::vec2(ui.available_width(), 228.0),
                                         Sense::hover(),
                                     );
                                     ui.painter().rect_filled(
@@ -8675,6 +8947,7 @@ impl eframe::App for App {
                 (screen.right() - panel_w - 12.0).max(screen.left() + 12.0),
             );
             let y = anchor.bottom() + 8.0;
+            let mut cancel_action: Option<NoticeCancel> = None;
             let area = egui::Area::new(egui::Id::unique("notices-popup"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(x, y))
@@ -8789,12 +9062,18 @@ impl eframe::App for App {
                                                         );
                                                         ui.vertical(|ui| {
                                                             ui.spacing_mut().item_spacing.y = 3.0;
-                                                            ui.label(
-                                                                RichText::new(&n.title)
-                                                                    .size(12.5)
-                                                                    .color(text())
-                                                                    .strong(),
-                                                            );
+                                                            ui.horizontal(|ui| {
+                                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                                if n.active && n.progress.is_none() {
+                                                                    ui.spinner();
+                                                                }
+                                                                ui.label(
+                                                                    RichText::new(&n.title)
+                                                                        .size(12.5)
+                                                                        .color(text())
+                                                                        .strong(),
+                                                                );
+                                                            });
                                                             if !n.detail.is_empty() {
                                                                 ui.label(
                                                                     RichText::new(&n.detail)
@@ -8818,6 +9097,15 @@ impl eframe::App for App {
                                                                 egui::Align::Min,
                                                             ),
                                                             |ui| {
+                                                                if n.active
+                                                                    && n.cancel.is_some()
+                                                                    && mini_button(ui, "Cancelar")
+                                                                        .on_hover_text("Cancelar este proceso")
+                                                                        .clicked()
+                                                                {
+                                                                    cancel_action =
+                                                                        n.cancel.clone();
+                                                                }
                                                                 if ui
                                                                     .add(
                                                                         egui::Button::new(
@@ -8851,6 +9139,13 @@ impl eframe::App for App {
                             }
                         });
                 });
+            if let Some(action) = cancel_action {
+                match action {
+                    NoticeCancel::Worker => self.cancel_worker(),
+                    NoticeCancel::Demucs => self.cancel_demucs(),
+                    NoticeCancel::Download(name) => self.cancel_download(&name),
+                }
+            }
             // Cerrar al hacer clic fuera del panel (y fuera de la campana).
             if self.notices_open
                 && ctx.input(|i| i.pointer.any_click())
@@ -8916,6 +9211,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             }
         }),
         None,
+        Arc::new(AtomicBool::new(false)),
     )?;
     eprintln!("whisper devolvió {} palabras", words.len());
     let (aligned, stats) = align_srt_with_words(&srt, &words)?;
