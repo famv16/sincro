@@ -53,9 +53,9 @@ NSIS can be installed with `winget install NSIS.NSIS`. The installer script is `
 ### Automated builds and downloads (GitHub Actions)
 `.github/workflows/build.yml` builds and tests on real Linux and Windows runners and uploads both artifacts (`Sincro-linux-x64`, `Sincro-windows-x64`). When a `v*` tag is pushed, the `release` job publishes a GitHub Release with the Linux tarball, the Windows installer, the portable zip and `SHA256SUMS.txt`.
 
-The source repository is private; the installers are also mirrored to the public downloads repository `famv16/sincro-releases` (via the `RELEASE_TOKEN` secret):
+The installers are published as GitHub Releases of this repository:
 
-- Downloads: <https://github.com/famv16/sincro-releases/releases/latest>
+- Downloads: <https://github.com/famv16/sincro/releases/latest>
 
 ### How to test on Windows
 1. Easiest: run the **Build installers** workflow on GitHub and download the `Sincro-windows-x64` artifact (installer + portable zip).
