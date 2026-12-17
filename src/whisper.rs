@@ -266,3 +266,48 @@ fn num_threads() -> i32 {
         .map(|n| n.get().min(8) as i32)
         .unwrap_or(4)
 }
+
+/// Quick check that a Groq API key works and can reach the Whisper models.
+/// Returns a short label on success.
+pub fn test_groq_key(api_key: &str) -> Result<String, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("pegá primero tu API key de Groq".to_string());
+    }
+    let mut response = ureq::get("https://api.groq.com/openai/v1/models")
+        .header("Authorization", &format!("Bearer {key}"))
+        .call()
+        .map_err(|e| format!("Groq rechazó la key o no respondió: {e}"))?;
+    let value: serde_json::Value = response
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("respuesta inválida de Groq: {e}"))?;
+    let models = value
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(|i| i.as_str()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if models.is_empty() {
+        return Err("la key respondió pero la cuenta no tiene modelos disponibles".to_string());
+    }
+    let whisper_count = models.iter().filter(|id| id.contains("whisper")).count();
+    if whisper_count == 0 {
+        return Err("la key es válida pero la cuenta no tiene modelos Whisper".to_string());
+    }
+    Ok(format!("Groq · {whisper_count} modelos de Whisper"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_groq_key_requires_a_key() {
+        let err = test_groq_key("   ").unwrap_err();
+        assert!(err.contains("API key de Groq"), "unexpected: {err}");
+    }
+}

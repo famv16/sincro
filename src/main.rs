@@ -1147,6 +1147,17 @@ fn inline_download_fraction(progress: f32) -> f32 {
     ((progress - 0.05) / 0.10).clamp(0.0, 1.0)
 }
 
+/// Velocidad, precisión y RAM aproximada de cada modelo de Whisper local.
+fn whisper_model_specs(id: &str) -> (&'static str, &'static str, &'static str) {
+    match id {
+        "tiny" => ("muy rápida", "básica", "~1 GB"),
+        "base" => ("rápida", "buena", "~1.5 GB"),
+        "small" => ("media", "muy buena", "~3 GB"),
+        "medium" => ("lenta", "la mejor", "~6 GB"),
+        _ => ("media", "buena", "~2 GB"),
+    }
+}
+
 fn format_file_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -1613,6 +1624,11 @@ enum DlMsg {
     Done(Result<PathBuf, String>),
 }
 
+enum DemucsMsg {
+    Step(String, Option<f32>),
+    Done(Result<(), String>),
+}
+
 struct Download {
     name: String,
     rx: Receiver<DlMsg>,
@@ -1728,8 +1744,10 @@ struct App {
     separate_vocals: bool,
     has_demucs: bool,
     demucs_cmd: Vec<String>,
-    demucs_rx: Option<Receiver<Result<(), String>>>,
+    demucs_rx: Option<Receiver<DemucsMsg>>,
     demucs_notice: Option<u64>,
+    demucs_step: String,
+    whisper_inspect: Option<String>,
     speed: f64,
     volume: f32,
     muted: bool,
@@ -1808,6 +1826,8 @@ impl Default for App {
             demucs_cmd,
             demucs_rx: None,
             demucs_notice: None,
+            demucs_step: String::new(),
+            whisper_inspect: None,
             speed: 1.0,
             volume: 0.9,
             muted: false,
@@ -2199,20 +2219,120 @@ impl App {
             .color(muted()),
         );
         ui.add_space(10.0);
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Hacé clic en un modelo para ver sus detalles y cómo usarlo, sin descargarlo.")
+                .size(10.5)
+                .color(dim()),
+        );
+        ui.add_space(10.0);
         let mut choose: Option<String> = None;
         let mut download: Option<String> = None;
+
+        // Panel de detalles del modelo elegido para mirar (no descarga nada).
+        if let Some(sel) = self.whisper_inspect.clone()
+            && let Some((id, desc)) = MODEL_OPTIONS.iter().find(|(m, _)| **m == sel).copied()
+        {
+            let installed = sincro::whisper::installed_model_bytes(id);
+            let active = self.settings.whisper_model == id;
+            let downloading = self.downloads.iter().any(|d| d.name == id)
+                || self.inline_model_download.as_deref() == Some(id);
+            let rating = sincro::system::model_rating(id, threads, ram_gb);
+            let rcol = match rating {
+                sincro::system::Rating::Recommended => OK,
+                sincro::system::Rating::Regular => WARN,
+                sincro::system::Rating::NotRecommended => BAD,
+            };
+            let (speed, precision, ram) = whisper_model_specs(id);
+            let usage = if active {
+                if installed.is_some() {
+                    "Está elegido y listo: se usa para transcribir y alinear en toda la app."
+                } else if downloading {
+                    "Está elegido y se está descargando; al terminar queda listo para usar."
+                } else {
+                    "Está elegido. Se descarga solo la primera vez que transcribas o alinees; también podés bajarlo ahora."
+                }
+            } else if installed.is_some() {
+                "Ya está instalado: al usarlo queda elegido para transcribir y alinear en toda la app."
+            } else {
+                "Podés elegirlo sin descargarlo: se baja solo la primera vez que transcribas o alinees, o bajalo ahora si querés."
+            };
+            egui::Frame::new()
+                .fill(glass(transparent, 124, 108, 246, 26))
+                .stroke(Stroke::new(1.2, accent()))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new(id).font(bold(13.0)).color(text()));
+                        ui.label(
+                            RichText::new(format!("· {} para tu PC", rating.label()))
+                                .size(10.5)
+                                .color(rcol),
+                        );
+                    });
+                    ui.add_space(3.0);
+                    ui.label(RichText::new(desc).size(11.0).color(muted()));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Velocidad: {speed}  ·  Precisión: {precision}  ·  RAM aproximada: {ram}"
+                        ))
+                        .size(10.5)
+                        .color(muted()),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(usage).size(10.5).color(dim()));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if active {
+                            if downloading {
+                                ui.spinner();
+                                ui.label(RichText::new("● En uso · descargando…").size(11.5).color(accent()));
+                            } else {
+                                ui.label(RichText::new("● En uso").size(11.5).color(OK));
+                            }
+                        } else if primary_button(ui, "Usar este modelo").clicked() {
+                            choose = Some(id.to_string());
+                        }
+                        if installed.is_none()
+                            && !downloading
+                            && ghost_button(ui, "Descargar ahora").clicked()
+                        {
+                            download = Some(id.to_string());
+                        }
+                        if !active && installed.is_none() && !downloading {
+                            ui.label(
+                                RichText::new("o se baja solo al usarlo")
+                                    .size(10.5)
+                                    .color(dim()),
+                            );
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+        }
+
         for (id, desc) in MODEL_OPTIONS {
             let installed = sincro::whisper::installed_model_bytes(id);
             let active = self.settings.whisper_model == *id;
             let downloading = self.downloads.iter().any(|d| d.name == *id)
                 || self.inline_model_download.as_deref() == Some(*id);
-            egui::Frame::new()
+            let inspected = self.whisper_inspect.as_deref() == Some(*id);
+            let card = egui::Frame::new()
                 .fill(if active {
                     glass(transparent, 124, 108, 246, 40)
+                } else if inspected {
+                    glass(transparent, 30, 36, 60, 220)
                 } else {
                     glass(transparent, 18, 22, 36, 190)
                 })
-                .stroke(Stroke::new(1.0, if active { accent() } else { border() }))
+                .stroke(Stroke::new(
+                    if inspected { 1.6 } else { 1.0 },
+                    if inspected || active { accent() } else { border() },
+                ))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(egui::Margin::symmetric(14, 11))
                 .show(ui, |ui| {
@@ -2241,81 +2361,71 @@ impl App {
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
-                                match installed {
-                                    Some(bytes) if !downloading => {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "✓ {:.0} MB",
-                                                bytes as f32 / 1_048_576.0
-                                            ))
+                                if downloading {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("descargando…")
                                             .size(10.5)
-                                            .color(OK),
-                                        );
-                                        if active {
-                                            ui.label(
-                                                RichText::new("● en uso").size(10.5).color(OK),
-                                            );
-                                        } else if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("Usar").size(11.0),
-                                                )
-                                                .corner_radius(CornerRadius::same(9))
-                                                .min_size(egui::vec2(74.0, 26.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            choose = Some((*id).to_string());
-                                        }
-                                    }
-                                    Some(_) => {
-                                        ui.spinner();
+                                            .color(muted()),
+                                    );
+                                } else if let Some(bytes) = installed {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "✓ {:.0} MB",
+                                            bytes as f32 / 1_048_576.0
+                                        ))
+                                        .size(10.5)
+                                        .color(OK),
+                                    );
+                                    if active {
                                         ui.label(
-                                            RichText::new("descargando…")
-                                                .size(10.5)
-                                                .color(muted()),
+                                            RichText::new("● en uso").size(10.5).color(OK),
                                         );
                                     }
-                                    None if downloading => {
-                                        ui.spinner();
+                                } else {
+                                    if active {
                                         ui.label(
-                                            RichText::new("descargando…")
+                                            RichText::new("● elegido")
                                                 .size(10.5)
-                                                .color(muted()),
+                                                .color(accent()),
                                         );
                                     }
-                                    None => {
-                                        if active {
-                                            ui.label(
-                                                RichText::new("● elegido · sin descargar")
-                                                    .size(10.5)
-                                                    .color(accent()),
-                                            );
-                                        } else {
-                                            ui.label(
-                                                RichText::new("no instalado")
-                                                    .size(10.5)
-                                                    .color(dim()),
-                                            );
-                                        }
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("Descargar").size(11.0),
-                                                )
-                                                .corner_radius(CornerRadius::same(9))
-                                                .min_size(egui::vec2(86.0, 26.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            download = Some((*id).to_string());
-                                        }
-                                    }
+                                    ui.label(
+                                        RichText::new("no instalado")
+                                            .size(10.5)
+                                            .color(dim()),
+                                    );
                                 }
                             },
                         );
                     });
                 });
+            let row_resp = ui.interact(
+                card.response.rect,
+                ui.make_persistent_id(("whisper_model_row", *id)),
+                Sense::click(),
+            );
+            if row_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if !inspected {
+                    ui.painter().rect_stroke(
+                        card.response.rect.shrink(0.5),
+                        CornerRadius::same(12),
+                        Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(147, 133, 255, 130),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            if row_resp.clicked() {
+                self.whisper_inspect = if inspected {
+                    None
+                } else {
+                    Some((*id).to_string())
+                };
+            }
             ui.add_space(6.0);
         }
         if let Some(m) = choose {
@@ -2368,15 +2478,16 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 ui.spinner();
-                ui.label(
-                    RichText::new("Instalando Demucs con pip… (puede tardar varios minutos)")
-                        .size(11.5)
-                        .color(muted()),
-                );
+                let step = if self.demucs_step.is_empty() {
+                    "Instalando Demucs…".to_string()
+                } else {
+                    self.demucs_step.clone()
+                };
+                ui.label(RichText::new(step).size(11.5).color(muted()));
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Mirá el progreso en las notificaciones (icono arriba a la derecha).")
+                RichText::new("Sincro lo instala solo en su carpeta: no hagas nada más. El progreso también sale en las notificaciones.")
                     .size(10.5)
                     .color(dim()),
             );
@@ -2390,7 +2501,7 @@ impl App {
                             .min_size(egui::vec2(0.0, 28.0)),
                     )
                     .on_hover_text(
-                        "Instala Demucs con pip en tu usuario (Linux y Windows). Necesita Python 3 y ~2 GB de descarga.",
+                        "Sincro descarga e instala todo en su propia carpeta (no toca tu sistema ni hace falta instalar Python).",
                     )
                     .clicked()
                 {
@@ -2400,7 +2511,7 @@ impl App {
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Usa tu Python 3 (pip install --user demucs). Necesita internet y ~2 GB (PyTorch). Todo corre local.")
+                RichText::new("Se instala solo con un clic: Sincro descarga lo necesario (~300 MB, una vez) y queda listo. No hace falta instalar Python ni nada a mano.")
                     .size(10.5)
                     .color(dim()),
             );
@@ -2437,12 +2548,28 @@ impl App {
         });
         ui.add_space(12.0);
         field_label(ui, "API KEY DE GROQ");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.settings.groq_api_key)
-                .password(true)
-                .desired_width(f32::INFINITY)
-                .hint_text("gsk_…"),
-        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let field_w = (ui.available_width() - 108.0).max(160.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings.groq_api_key)
+                    .password(true)
+                    .desired_width(field_w)
+                    .hint_text("gsk_…"),
+            );
+            if ghost_button(ui, "Probar key")
+                .on_hover_text("Verifica la API key contra Groq")
+                .clicked()
+            {
+                let key = self.settings.groq_api_key.clone();
+                let (tx, rx) = channel();
+                self.test_rx = Some(rx);
+                self.status = "Probando API key de Groq…".to_string();
+                std::thread::spawn(move || {
+                    let _ = tx.send(sincro::whisper::test_groq_key(&key));
+                });
+            }
+        });
         ui.add_space(10.0);
         field_label(ui, "MODELO");
         let known_groq = sincro::whisper::GROQ_MODELS
@@ -4431,63 +4558,95 @@ impl App {
         if self.demucs_rx.is_some() || self.has_demucs {
             return;
         }
-        let (tx, rx) = channel::<Result<(), String>>();
+        let (tx, rx) = channel::<DemucsMsg>();
         self.demucs_rx = Some(rx);
+        self.demucs_step = "Preparando la instalación…".to_string();
         let id = self.notify(
             "Instalando Demucs…",
-            "pip install --user demucs (puede tardar varios minutos)".to_string(),
+            "Preparando la instalación (no hace falta Python)".to_string(),
             NoticeKind::Info,
-            None,
+            Some(0.0),
         );
         self.demucs_notice = Some(id);
         std::thread::spawn(move || {
-            let res = sincro::system::install_demucs();
-            let _ = tx.send(res);
+            let report = |text: &str, p: Option<f32>| {
+                let _ = tx.send(DemucsMsg::Step(text.to_string(), p));
+            };
+            let res = sincro::system::install_demucs(&report);
+            let _ = tx.send(DemucsMsg::Done(res));
         });
     }
 
     fn poll_demucs(&mut self, ctx: &egui::Context) {
         let Some(rx) = self.demucs_rx.take() else { return };
-        match rx.try_recv() {
-            Ok(Ok(())) => {
-                self.demucs_cmd = sincro::system::demucs_command();
-                self.has_demucs = !self.demucs_cmd.is_empty();
-                self.status = if self.has_demucs {
-                    "Demucs instalado ✓".to_string()
-                } else {
-                    "Demucs se instaló pero no se encontró en el PATH; reiniciá la app".to_string()
-                };
-                if let Some(id) = self.demucs_notice.take() {
-                    let (t, k) = if self.has_demucs {
-                        ("Demucs instalado".to_string(), NoticeKind::Ok)
+        loop {
+            match rx.try_recv() {
+                Ok(DemucsMsg::Step(text, progress)) => {
+                    self.demucs_step = text.clone();
+                    self.status = text.clone();
+                    if let Some(id) = self.demucs_notice {
+                        self.update_notice(
+                            id,
+                            None,
+                            Some(text),
+                            None,
+                            Some(progress),
+                            None,
+                        );
+                    }
+                }
+                Ok(DemucsMsg::Done(Ok(()))) => {
+                    self.demucs_cmd = sincro::system::demucs_command();
+                    self.has_demucs = !self.demucs_cmd.is_empty();
+                    self.demucs_step.clear();
+                    self.status = if self.has_demucs {
+                        "Demucs instalado ✓".to_string()
                     } else {
-                        (
-                            "Demucs instalado — reiniciá la app para detectarlo".to_string(),
-                            NoticeKind::Warn,
-                        )
+                        "Demucs se instaló pero no se encontró; reiniciá la app".to_string()
                     };
-                    self.update_notice(id, Some(t), None, Some(k), Some(None), Some(false));
+                    if let Some(id) = self.demucs_notice.take() {
+                        let (t, k) = if self.has_demucs {
+                            ("Demucs instalado".to_string(), NoticeKind::Ok)
+                        } else {
+                            (
+                                "Demucs instalado — reiniciá la app para detectarlo".to_string(),
+                                NoticeKind::Warn,
+                            )
+                        };
+                        self.update_notice(id, Some(t), None, Some(k), Some(None), Some(false));
+                    }
+                    self.demucs_rx = None;
+                    return;
                 }
-            }
-            Ok(Err(err)) => {
-                self.status = format!("No se pudo instalar Demucs: {err}");
-                if let Some(id) = self.demucs_notice.take() {
-                    self.update_notice(
-                        id,
-                        Some("Error instalando Demucs".to_string()),
-                        Some(err),
-                        Some(NoticeKind::Error),
-                        Some(None),
-                        Some(false),
-                    );
+                Ok(DemucsMsg::Done(Err(err))) => {
+                    self.demucs_step.clear();
+                    self.status = format!("No se pudo instalar Demucs: {err}");
+                    if let Some(id) = self.demucs_notice.take() {
+                        self.update_notice(
+                            id,
+                            Some("Error instalando Demucs".to_string()),
+                            Some(err),
+                            Some(NoticeKind::Error),
+                            Some(None),
+                            Some(false),
+                        );
+                    }
+                    self.demucs_rx = None;
+                    return;
                 }
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                self.demucs_rx = Some(rx);
-                ctx.request_repaint_after(Duration::from_millis(300));
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.demucs_rx = None;
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.demucs_rx = Some(rx);
+                    ctx.request_repaint_after(Duration::from_millis(150));
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.demucs_step.is_empty() {
+                        self.status = "La instalación de Demucs se interrumpió".to_string();
+                    }
+                    self.demucs_step.clear();
+                    self.demucs_rx = None;
+                    return;
+                }
             }
         }
     }
