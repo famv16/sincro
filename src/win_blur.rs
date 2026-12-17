@@ -48,14 +48,14 @@ mod imp {
             let dark: i32 = 1;
             DwmSetWindowAttribute(
                 hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
                 &dark as *const i32 as *const c_void,
                 core::mem::size_of::<i32>() as u32,
             );
             let backdrop: i32 = DWMSBT_TRANSIENTWINDOW;
             DwmSetWindowAttribute(
                 hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
                 &backdrop as *const i32 as *const c_void,
                 core::mem::size_of::<i32>() as u32,
             );
