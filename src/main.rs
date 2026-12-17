@@ -1343,6 +1343,64 @@ fn zoom_slider(ui: &mut egui::Ui, zoom: &mut f32) -> Option<f32> {
     changed
 }
 
+const VIDEO_PREVIEW_FPS: f64 = 4.0;
+
+fn loop_button(ui: &mut egui::Ui, on: bool, enabled: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(30.0, 28.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hovered = enabled && resp.hovered();
+    let p = ui.painter();
+    if on {
+        p.rect_filled(
+            rect,
+            CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(124, 108, 246, 46),
+        );
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(147, 133, 255, 150)),
+            egui::StrokeKind::Inside,
+        );
+    } else if hovered {
+        p.rect_filled(rect, CornerRadius::same(8), hover_overlay(24));
+    }
+    if hovered && enabled {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let col = if !enabled {
+        dim()
+    } else if on || hovered {
+        text()
+    } else {
+        muted()
+    };
+    let c = rect.center();
+    let r = 5.6;
+    let a0 = -2.1_f32;
+    let a1 = 2.55_f32;
+    let pts: Vec<egui::Pos2> = (0..=18)
+        .map(|i| {
+            let a = a0 + (a1 - a0) * i as f32 / 18.0;
+            egui::pos2(c.x + r * a.cos(), c.y + r * a.sin())
+        })
+        .collect();
+    let stroke = Stroke::new(1.6, col);
+    p.add(egui::Shape::line(pts, stroke));
+    let tip = egui::pos2(c.x + r * a1.cos(), c.y + r * a1.sin());
+    let tangent = egui::vec2(-a1.sin(), a1.cos());
+    let perp = egui::vec2(-tangent.y, tangent.x);
+    p.line_segment([tip, tip - tangent * 3.2 + perp * 2.6], stroke);
+    p.line_segment([tip, tip - tangent * 3.2 - perp * 2.6], stroke);
+    resp
+}
+
 fn paint_play_icon(
     painter: &egui::Painter,
     center: egui::Pos2,
@@ -2356,42 +2414,31 @@ impl Default for App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some((_, p)) = self.video_frames.first()
+            && let Some(dir) = p.parent()
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 impl App {
     fn player_loop_button(&mut self, ui: &mut egui::Ui, has_audio: bool) {
-        let loop_text = if self.loop_enabled { "⟲ Loop ON" } else { "⟲ Loop" };
-        let btn = egui::Button::new(
-            RichText::new(loop_text)
-                .size(11.0)
-                .color(if self.loop_enabled {
-                    Color32::from_rgb(199, 210, 254)
-                } else {
-                    muted()
-                }),
-        )
-        .fill(if self.loop_enabled {
-            Color32::from_rgba_unmultiplied(124, 108, 246, 44)
+        let enabled = has_audio && !self.running();
+        let tip = if self.loop_enabled {
+            "Repetir el subtítulo seleccionado: activado (L)"
         } else {
-            Color32::TRANSPARENT
-        })
-        .stroke(Stroke::new(
-            1.0,
-            if self.loop_enabled {
-                Color32::from_rgba_unmultiplied(147, 133, 255, 150)
-            } else {
-                border()
-            },
-        ))
-        .corner_radius(CornerRadius::same(9));
-        ui.add_enabled_ui(has_audio, |ui| {
-            if ui
-                .add(btn)
-                .on_hover_text("Repite el subtítulo seleccionado (L)")
-                .clicked()
-            {
-                self.loop_enabled = !self.loop_enabled;
-                self.refresh_loop();
-            }
-        });
+            "Repetir el subtítulo seleccionado (L)"
+        };
+        if loop_button(ui, self.loop_enabled, enabled)
+            .on_hover_text(tip)
+            .clicked()
+        {
+            self.loop_enabled = !self.loop_enabled;
+            self.refresh_loop();
+        }
     }
 
     fn player_cluster(&mut self, ui: &mut egui::Ui, has_audio: bool, _pos: f64) {
@@ -4355,6 +4402,11 @@ impl App {
     }
 
     fn start_video_frames(&mut self, path: PathBuf) {
+        if let Some((_, old)) = self.video_frames.first()
+            && let Some(dir) = old.parent()
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         self.video_texture = None;
         self.video_frames.clear();
         self.video_error = None;
@@ -4369,30 +4421,79 @@ impl App {
         self.video_rx = Some(rx);
         self.status = "Extrayendo cuadros del video con ffmpeg…".to_string();
         std::thread::spawn(move || {
-            let result = (|| -> Result<Vec<PathBuf>, String> {
-                let status = std::process::Command::new("ffmpeg")
-                    .args(["-v", "error", "-y", "-i"])
-                    .arg(&path)
-                    .args(["-vf", "fps=2,scale=480:-2", "-q:v", "4"])
-                    .arg(dir.join("f_%05d.jpg"))
-                    .status()
-                    .map_err(|e| format!("no se pudo ejecutar ffmpeg: {e}"))?;
-                if !status.success() {
-                    return Err("ffmpeg no pudo extraer los cuadros del video".to_string());
-                }
-                let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-                    .map_err(|e| e.to_string())?
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jpg"))
-                    .collect();
+            let collect = |dir: &PathBuf| -> Vec<PathBuf> {
+                let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok())
+                            .map(|e| e.path())
+                            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jpg"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 files.sort();
-                if files.is_empty() {
-                    return Err("no se generaron cuadros del video".to_string());
+                files
+            };
+            let mut child = match std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-an", "-i"])
+                .arg(&path)
+                .args([
+                    "-vf",
+                    &format!(
+                        "fps={VIDEO_PREVIEW_FPS},scale=640:-2:flags=fast_bilinear"
+                    ),
+                    "-q:v",
+                    "5",
+                ])
+                .arg(dir.join("f_%05d.jpg"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(Err(format!("no se pudo ejecutar ffmpeg: {e}")));
+                    return;
                 }
-                Ok(files)
-            })();
-            let _ = tx.send(result);
+            };
+            let mut last_sent = 0usize;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if !status.success() {
+                            let _ = tx.send(Err(
+                                "ffmpeg no pudo extraer los cuadros del video".to_string(),
+                            ));
+                            return;
+                        }
+                        let files = collect(&dir);
+                        if files.is_empty() {
+                            let _ = tx.send(Err(
+                                "no se generaron cuadros del video".to_string()
+                            ));
+                        } else {
+                            let _ = tx.send(Ok(files));
+                        }
+                        return;
+                    }
+                    Ok(None) => {
+                        let files = collect(&dir);
+                        if files.len() >= last_sent + 4
+                            || (last_sent == 0 && !files.is_empty())
+                        {
+                            last_sent = files.len();
+                            if tx.send(Ok(files)).is_err() {
+                                let _ = child.kill();
+                                return;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(350));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("ffmpeg falló: {e}")));
+                        return;
+                    }
+                }
+            }
         });
     }
 
@@ -5358,9 +5459,13 @@ impl App {
                         self.video_frames = files
                             .into_iter()
                             .enumerate()
-                            .map(|(i, p)| (i as f64 / 2.0, p))
+                            .map(|(i, p)| (i as f64 / VIDEO_PREVIEW_FPS, p))
                             .collect();
-                        self.status = format!("Video listo: {} cuadros", self.video_frames.len());
+                        self.status = format!(
+                            "Vista previa del video: {} cuadros",
+                            self.video_frames.len()
+                        );
+                        ctx.request_repaint();
                     }
                     Err(err) => {
                         self.video_error = Some(err.clone());
@@ -5634,7 +5739,8 @@ impl eframe::App for App {
         // Load the video frame for the current playhead position.
         if !self.video_frames.is_empty() {
             let pos = self.playhead();
-            let idx = ((pos * 2.0).floor() as usize).min(self.video_frames.len() - 1);
+            let idx = ((pos * VIDEO_PREVIEW_FPS).floor() as usize)
+                .min(self.video_frames.len() - 1);
             if self.video_texture.as_ref().map(|(i, _)| *i) != Some(idx) {
                 let path = &self.video_frames[idx].1;
                 if let Ok(img) = image::open(path) {
@@ -6166,7 +6272,7 @@ impl eframe::App for App {
                                 .truncate(),
                             );
                             if mini_button(ui, if has { "Cambiar…" } else { "Elegir…" })
-                                .on_hover_text("Elegir el audio para reproducir y alinear")
+                                .on_hover_text("Este es el audio que se escucha, se usa en la línea de tiempo, para alinear y transcribir. Si no elegís uno, se usa el audio del video.")
                                 .clicked()
                             {
                                 pick_audio = true;
@@ -6198,7 +6304,7 @@ impl eframe::App for App {
                                 .truncate(),
                             );
                             if mini_button(ui, if has { "Cambiar…" } else { "Elegir…" })
-                                .on_hover_text("Elegir el video para ver los cuadros")
+                                .on_hover_text("El video se usa solo para la vista previa (cuadros sincronizados). El sonido sale del audio de arriba.")
                                 .clicked()
                             {
                                 pick_video = true;
@@ -6655,12 +6761,28 @@ impl eframe::App for App {
                                         card_frame(transparent).show(ui, |ui| {
                                             ui.set_min_width(col1_w - 26.0);
                                             ui.set_max_width(col1_w - 26.0);
+                                            ui.set_min_height((row_h - 24.0).max(200.0));
+                                            let preview_w = ui.available_width();
                                             let compact_player = col1_w - 26.0 < 620.0;
-                                            let screen_h = (row_h
-                                                - if compact_player { 206.0 } else { 152.0 })
+                                            let max_preview_h = (row_h
+                                                - if compact_player { 190.0 } else { 152.0 })
                                             .max(110.0);
+                                            let preview_aspect = self
+                                                .video_texture
+                                                .as_ref()
+                                                .map(|(_, tex)| {
+                                                    let r = tex.resolution();
+                                                    r[0] as f32 / r[1].max(1) as f32
+                                                })
+                                                .unwrap_or(16.0 / 9.0);
+                                            let screen_h = if self.video.is_some() {
+                                                (preview_w / preview_aspect.max(0.3))
+                                                    .clamp(130.0, max_preview_h)
+                                            } else {
+                                                max_preview_h
+                                            };
                                             let (rect, preview_resp) = ui.allocate_exact_size(
-                                                egui::vec2(ui.available_width(), screen_h),
+                                                egui::vec2(preview_w, screen_h),
                                                 Sense::click(),
                                             );
                                             let has_media =
@@ -6857,6 +6979,36 @@ impl eframe::App for App {
                                                     FontId::monospace(10.0),
                                                     Color32::from_rgb(254, 205, 211),
                                                 );
+                                                if self.video.is_some() {
+                                                    let note = match (&self.audio, &self.video) {
+                                                        (Some(a), Some(v)) if a == v => {
+                                                            "♪ audio del video".to_string()
+                                                        }
+                                                        (Some(a), _) => format!(
+                                                            "♪ audio: {}",
+                                                            a.file_name()
+                                                                .and_then(|n| n.to_str())
+                                                                .unwrap_or("")
+                                                        ),
+                                                        (None, _) => "♪ sin audio".to_string(),
+                                                    };
+                                                    let note = fit_text(
+                                                        &clip,
+                                                        &note,
+                                                        FontId::proportional(9.0),
+                                                        (rect.width() - 100.0).max(60.0),
+                                                    );
+                                                    painter.text(
+                                                        egui::pos2(
+                                                            rect.left() + 12.0,
+                                                            rect.top() + 28.0,
+                                                        ),
+                                                        Align2::LEFT_TOP,
+                                                        note,
+                                                        FontId::proportional(9.0),
+                                                        Color32::from_rgba_unmultiplied(238, 241, 248, 140),
+                                                    );
+                                                }
                                             }
 
                                             if let Some(text) = &active_text {
@@ -6900,6 +7052,8 @@ impl eframe::App for App {
 
                                             if has_media
                                                 && can_play
+                                                && (self.video.is_none()
+                                                    || self.video_texture.is_some())
                                                 && (!playing || preview_resp.hovered())
                                             {
                                                 let c = rect.center()
@@ -6979,6 +7133,17 @@ impl eframe::App for App {
                                                 self.open_media(path);
                                             }
 
+                                            if self.video.is_some() {
+                                                // Con video, el preview respeta su proporción:
+                                                // empujamos los controles al pie de la tarjeta.
+                                                let controls_est =
+                                                    if compact_player { 150.0 } else { 112.0 };
+                                                let spacer =
+                                                    (ui.available_height() - controls_est).max(0.0);
+                                                if spacer > 0.0 {
+                                                    ui.add_space(spacer);
+                                                }
+                                            }
                                             ui.add_space(8.0);
                                             // ---- barra de progreso con marcas de cues ----
                                             let dur = self.duration.max(0.001);
@@ -7076,20 +7241,19 @@ impl eframe::App for App {
                                                 });
                                             } else {
                                                 ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
                                                     self.player_loop_button(ui, has_audio);
+                                                    let used = 30.0 + 238.0 + 30.0 + 12.0;
+                                                    ui.add_space(((total_w - used) / 2.0).max(2.0));
+                                                    self.player_cluster(ui, has_audio, pos);
                                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                         self.player_fullscreen_button(ui, &ctx);
                                                     });
                                                 });
-                                                ui.add_space(4.0);
-                                                ui.horizontal(|ui| {
-                                                    ui.add_space(((total_w - 238.0) / 2.0).max(0.0));
-                                                    self.player_volume_speed(ui, has_audio);
-                                                });
                                                 ui.add_space(6.0);
                                                 ui.horizontal(|ui| {
-                                                    ui.add_space(((total_w - 238.0) / 2.0).max(0.0));
-                                                    self.player_cluster(ui, has_audio, pos);
+                                                    ui.add_space(((total_w - 200.0) / 2.0).max(0.0));
+                                                    self.player_volume_speed(ui, has_audio);
                                                 });
                                             }
                                             ui.add_space(4.0);
@@ -7166,6 +7330,7 @@ impl eframe::App for App {
                                         card_frame(transparent).show(ui, |ui| {
                                             ui.set_min_width(col2_w - 26.0);
                                             ui.set_max_width(col2_w - 26.0);
+                                            ui.set_min_height((row_h - 24.0).max(200.0));
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new("Subtítulos")

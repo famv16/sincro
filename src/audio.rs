@@ -15,8 +15,44 @@ use symphonia::core::probe::Hint;
 /// Target sample rate expected by Whisper.
 pub const TARGET_RATE: u32 = 16_000;
 
-/// Decode `path` (WAV, MP3, FLAC, OGG, M4A/AAC) into 16 kHz mono f32 samples.
+/// Decode `path` (WAV, MP3, FLAC, OGG, M4A/AAC or the audio track of a video)
+/// into 16 kHz mono f32 samples. Tries symphonia first and falls back to
+/// ffmpeg when the container/codec is not supported natively.
 pub fn load_mono_16k(path: &Path) -> Result<Vec<f32>, String> {
+    match load_mono_16k_native(path) {
+        Ok(samples) => Ok(samples),
+        Err(err) => match load_mono_16k_ffmpeg(path) {
+            Ok(samples) => Ok(samples),
+            Err(_) => Err(err),
+        },
+    }
+}
+
+fn load_mono_16k_ffmpeg(path: &Path) -> Result<Vec<f32>, String> {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"])
+        .output()
+        .map_err(|e| format!("no se pudo ejecutar ffmpeg: {e}"))?;
+    if !out.status.success() {
+        return Err("ffmpeg no pudo decodificar el audio".to_string());
+    }
+    let bytes = out.stdout;
+    if bytes.len() < 4 {
+        return Err("el archivo no tiene una pista de audio".to_string());
+    }
+    let samples: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if samples.is_empty() {
+        return Err("el archivo no tiene una pista de audio".to_string());
+    }
+    Ok(samples)
+}
+
+fn load_mono_16k_native(path: &Path) -> Result<Vec<f32>, String> {
     let file = File::open(path).map_err(|e| format!("no se pudo abrir el audio: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
