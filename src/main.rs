@@ -1127,6 +1127,26 @@ fn paint_transfer_arrow(painter: &egui::Painter, center: egui::Pos2, up: bool, c
     );
 }
 
+/// Convierte la etapa «Descargando modelo… 32 MB» en el detalle de la notificación.
+fn download_notice_detail(stage: &str) -> String {
+    match stage.trim().strip_prefix("Descargando modelo…") {
+        Some(rest) => {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                "Descargando el modelo…".to_string()
+            } else {
+                format!("{rest} descargados")
+            }
+        }
+        None => stage.to_string(),
+    }
+}
+
+/// Fracción descargada (0..1) a partir del progreso global del worker (0.05..0.15).
+fn inline_download_fraction(progress: f32) -> f32 {
+    ((progress - 0.05) / 0.10).clamp(0.0, 1.0)
+}
+
 fn format_file_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -1727,6 +1747,7 @@ struct App {
     bell_rect: Option<egui::Rect>,
     downloads: Vec<Download>,
     model_notice: Option<u64>,
+    inline_model_download: Option<String>,
     clipboard_cue: Option<SrtCue>,
     video: Option<PathBuf>,
     video_frames: Vec<(f64, PathBuf)>,
@@ -1804,6 +1825,7 @@ impl Default for App {
             bell_rect: None,
             downloads: Vec::new(),
             model_notice: None,
+            inline_model_download: None,
             clipboard_cue: None,
             video: None,
             video_frames: Vec::new(),
@@ -2182,7 +2204,8 @@ impl App {
         for (id, desc) in MODEL_OPTIONS {
             let installed = sincro::whisper::installed_model_bytes(id);
             let active = self.settings.whisper_model == *id;
-            let downloading = self.downloads.iter().any(|d| d.name == *id);
+            let downloading = self.downloads.iter().any(|d| d.name == *id)
+                || self.inline_model_download.as_deref() == Some(*id);
             egui::Frame::new()
                 .fill(if active {
                     glass(transparent, 124, 108, 246, 40)
@@ -3954,17 +3977,21 @@ impl App {
         let model = self.whisper_model();
         let separate = self.separate_vocals && self.has_demucs && !cloud;
         let demucs_cmd = self.demucs_cmd.clone();
-        if !cloud
-            && sincro::whisper::installed_model_bytes(&model).is_none()
-            && self.model_notice.is_none()
-        {
-            let id = self.notify(
-                format!("Descargando modelo {model}"),
-                "Se descarga una sola vez; la transcripción arranca al terminar.".to_string(),
-                NoticeKind::Info,
-                Some(0.0),
-            );
-            self.model_notice = Some(id);
+        if !cloud && sincro::whisper::installed_model_bytes(&model).is_none() {
+            self.inline_model_download = Some(model.clone());
+            let has_notice = self
+                .model_notice
+                .map(|id| self.notices.iter().any(|n| n.id == id))
+                .unwrap_or(false);
+            if !has_notice {
+                let id = self.notify(
+                    format!("Descargando modelo {model}"),
+                    "Se descarga una sola vez; la transcripción arranca al terminar.".to_string(),
+                    NoticeKind::Info,
+                    Some(0.0),
+                );
+                self.model_notice = Some(id);
+            }
         }
         std::thread::spawn(move || {
             let tx_progress = tx.clone();
@@ -4063,16 +4090,21 @@ impl App {
         self.stats = None;
 
         let model = self.whisper_model();
-        if sincro::whisper::installed_model_bytes(&model).is_none()
-            && self.model_notice.is_none()
-        {
-            let id = self.notify(
-                format!("Descargando modelo {model}"),
-                "Se descarga una sola vez; la alineación arranca al terminar.".to_string(),
-                NoticeKind::Info,
-                Some(0.0),
-            );
-            self.model_notice = Some(id);
+        if sincro::whisper::installed_model_bytes(&model).is_none() {
+            self.inline_model_download = Some(model.clone());
+            let has_notice = self
+                .model_notice
+                .map(|id| self.notices.iter().any(|n| n.id == id))
+                .unwrap_or(false);
+            if !has_notice {
+                let id = self.notify(
+                    format!("Descargando modelo {model}"),
+                    "Se descarga una sola vez; la alineación arranca al terminar.".to_string(),
+                    NoticeKind::Info,
+                    Some(0.0),
+                );
+                self.model_notice = Some(id);
+            }
         }
         let separate = self.separate_vocals && self.has_demucs;
         let demucs_cmd = self.demucs_cmd.clone();
@@ -4621,17 +4653,19 @@ impl App {
         for msg in events {
             match msg {
                 Msg::Progress(p, stage) => {
-                    if let Some(id) = self.model_notice {
-                        if stage.contains("Descargando modelo") {
+                    if stage.starts_with("Descargando modelo") {
+                        if let Some(id) = self.model_notice {
                             self.update_notice(
                                 id,
                                 None,
-                                Some(stage.clone()),
+                                Some(download_notice_detail(&stage)),
                                 None,
-                                Some(Some(p)),
-                                None,
+                                Some(Some(inline_download_fraction(p))),
+                                Some(true),
                             );
-                        } else {
+                        }
+                    } else if self.inline_model_download.is_some() && p >= 0.16 {
+                        if let Some(id) = self.model_notice.take() {
                             self.update_notice(
                                 id,
                                 Some("Modelo descargado".to_string()),
@@ -4640,8 +4674,8 @@ impl App {
                                 Some(None),
                                 Some(false),
                             );
-                            self.model_notice = None;
                         }
+                        self.inline_model_download = None;
                     }
                     self.progress = p;
                     self.stage = stage;
@@ -4661,18 +4695,19 @@ impl App {
                 }
                 Msg::Done(result) => {
                     done = true;
-                    if let Some(id) = self.model_notice.take() {
-                        self.update_notice(
-                            id,
-                            Some("Modelo descargado".to_string()),
-                            None,
-                            Some(NoticeKind::Ok),
-                            Some(None),
-                            Some(false),
-                        );
-                    }
+                    let was_downloading = self.inline_model_download.take().is_some();
                     match *result {
                         Ok((srt, stats)) => {
+                            if let Some(id) = self.model_notice.take() {
+                                self.update_notice(
+                                    id,
+                                    Some("Modelo descargado".to_string()),
+                                    None,
+                                    Some(NoticeKind::Ok),
+                                    Some(None),
+                                    Some(false),
+                                );
+                            }
                             self.warnings = srt.validate();
                             self.status = format!(
                                 "Alineado: {} palabras, {} interpoladas ({} cues)",
@@ -4685,24 +4720,39 @@ impl App {
                             self.save_project_now();
                         }
                         Err(err) => {
+                            if let Some(id) = self.model_notice.take() {
+                                self.update_notice(
+                                    id,
+                                    Some(if was_downloading {
+                                        "Error descargando el modelo".to_string()
+                                    } else {
+                                        "Error al alinear".to_string()
+                                    }),
+                                    Some(err.clone()),
+                                    Some(NoticeKind::Error),
+                                    Some(None),
+                                    Some(false),
+                                );
+                            }
                             self.status = format!("Error al alinear: {err}");
                         }
                     }
                 }
                 Msg::SrtReady(result) => {
                     done = true;
-                    if let Some(id) = self.model_notice.take() {
-                        self.update_notice(
-                            id,
-                            Some("Modelo descargado".to_string()),
-                            None,
-                            Some(NoticeKind::Ok),
-                            Some(None),
-                            Some(false),
-                        );
-                    }
+                    let was_downloading = self.inline_model_download.take().is_some();
                     match *result {
                         Ok(srt) => {
+                            if let Some(id) = self.model_notice.take() {
+                                self.update_notice(
+                                    id,
+                                    Some("Modelo descargado".to_string()),
+                                    None,
+                                    Some(NoticeKind::Ok),
+                                    Some(None),
+                                    Some(false),
+                                );
+                            }
                             let cues = srt.cues.len();
                             if self.show_new_project {
                                 let path = std::env::temp_dir()
@@ -4736,7 +4786,23 @@ impl App {
                                 self.save_project_now();
                             }
                         }
-                        Err(err) => self.status = format!("Whisper local: {err}"),
+                        Err(err) => {
+                            if let Some(id) = self.model_notice.take() {
+                                self.update_notice(
+                                    id,
+                                    Some(if was_downloading {
+                                        "Error descargando el modelo".to_string()
+                                    } else {
+                                        "Error en Whisper local".to_string()
+                                    }),
+                                    Some(err.clone()),
+                                    Some(NoticeKind::Error),
+                                    Some(None),
+                                    Some(false),
+                                );
+                            }
+                            self.status = format!("Whisper local: {err}");
+                        }
                     }
                 }
             }
@@ -4744,6 +4810,7 @@ impl App {
         if done {
             self.progress = 0.0;
             self.stage.clear();
+            self.inline_model_download = None;
         } else {
             self.rx = Some(rx);
             ctx.request_repaint_after(Duration::from_millis(80));
@@ -7481,4 +7548,34 @@ fn main() -> eframe::Result {
     );
     let _ = std::fs::remove_file(&lock_path);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_notice_detail_uses_megabytes() {
+        assert_eq!(
+            download_notice_detail("Descargando modelo… 32 MB"),
+            "32 MB descargados"
+        );
+        assert_eq!(
+            download_notice_detail("Descargando modelo…"),
+            "Descargando el modelo…"
+        );
+        assert_eq!(
+            download_notice_detail("Transcribiendo con Whisper…"),
+            "Transcribiendo con Whisper…"
+        );
+    }
+
+    #[test]
+    fn inline_download_fraction_maps_worker_progress() {
+        assert_eq!(inline_download_fraction(0.05), 0.0);
+        assert!((inline_download_fraction(0.10) - 0.5).abs() < 1e-6);
+        assert_eq!(inline_download_fraction(0.15), 1.0);
+        assert_eq!(inline_download_fraction(0.8), 1.0);
+        assert_eq!(inline_download_fraction(0.0), 0.0);
+    }
 }
