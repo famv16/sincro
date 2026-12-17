@@ -4433,67 +4433,114 @@ impl App {
                 files.sort();
                 files
             };
-            let mut child = match std::process::Command::new("ffmpeg")
-                .args(["-v", "error", "-y", "-an", "-i"])
-                .arg(&path)
-                .args([
-                    "-vf",
-                    &format!(
-                        "fps={VIDEO_PREVIEW_FPS},scale=640:-2:flags=fast_bilinear"
-                    ),
-                    "-q:v",
-                    "5",
-                ])
-                .arg(dir.join("f_%05d.jpg"))
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx.send(Err(format!("no se pudo ejecutar ffmpeg: {e}")));
-                    return;
+            let clean = |dir: &PathBuf| {
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for e in rd.flatten() {
+                        if e.path().extension().and_then(|x| x.to_str()) == Some("jpg") {
+                            let _ = std::fs::remove_file(e.path());
+                        }
+                    }
                 }
             };
-            let mut last_sent = 0usize;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        if !status.success() {
-                            let _ = tx.send(Err(
-                                "ffmpeg no pudo extraer los cuadros del video".to_string(),
-                            ));
-                            return;
-                        }
-                        let files = collect(&dir);
-                        if files.is_empty() {
-                            let _ = tx.send(Err(
-                                "no se generaron cuadros del video".to_string()
-                            ));
-                        } else {
-                            let _ = tx.send(Ok(files));
-                        }
-                        return;
-                    }
-                    Ok(None) => {
-                        let files = collect(&dir);
-                        if files.len() >= last_sent + 4
-                            || (last_sent == 0 && !files.is_empty())
-                        {
-                            last_sent = files.len();
-                            if tx.send(Ok(files)).is_err() {
-                                let _ = child.kill();
-                                return;
-                            }
-                        }
-                        std::thread::sleep(Duration::from_millis(350));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(format!("ffmpeg falló: {e}")));
-                        return;
+            // 1) intento con decodificación por hardware (VAAPI) si hay GPU;
+            // 2) reserva en CPU (siempre funciona).
+            let mut attempts: Vec<Option<String>> = Vec::new();
+            #[cfg(target_os = "linux")]
+            {
+                for dev in ["/dev/dri/renderD128", "/dev/dri/renderD129"] {
+                    if Path::new(dev).exists() {
+                        attempts.push(Some(dev.to_string()));
+                        break;
                     }
                 }
             }
+            attempts.push(None);
+            let mut last_err = String::from("no se pudo extraer el video");
+            for (attempt_idx, hw) in attempts.iter().enumerate() {
+                clean(&dir);
+                let mut cmd = std::process::Command::new("ffmpeg");
+                cmd.args(["-v", "error", "-y", "-an"]);
+                if let Some(dev) = hw {
+                    cmd.args([
+                        "-hwaccel",
+                        "vaapi",
+                        "-vaapi_device",
+                        dev,
+                        "-hwaccel_output_format",
+                        "vaapi",
+                    ]);
+                    cmd.arg("-i").arg(&path);
+                    cmd.args([
+                        "-vf",
+                        &format!(
+                            "fps={VIDEO_PREVIEW_FPS},scale_vaapi=w=640:h=-2,hwdownload,format=nv12"
+                        ),
+                        "-q:v",
+                        "5",
+                    ]);
+                } else {
+                    cmd.arg("-i").arg(&path);
+                    cmd.args([
+                        "-vf",
+                        &format!(
+                            "fps={VIDEO_PREVIEW_FPS},scale=640:-2:flags=fast_bilinear"
+                        ),
+                        "-q:v",
+                        "5",
+                    ]);
+                }
+                cmd.arg(dir.join("f_%05d.jpg"))
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        last_err = format!("no se pudo ejecutar ffmpeg: {e}");
+                        continue;
+                    }
+                };
+                let mut last_sent = 0usize;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            if !status.success() {
+                                last_err = "ffmpeg no pudo extraer los cuadros del video".to_string();
+                                break;
+                            }
+                            let files = collect(&dir);
+                            if files.is_empty() {
+                                last_err = "no se generaron cuadros del video".to_string();
+                                break;
+                            }
+                            let _ = tx.send(Ok(files));
+                            return;
+                        }
+                        Ok(None) => {
+                            let files = collect(&dir);
+                            if files.len() >= last_sent + 4
+                                || (last_sent == 0 && !files.is_empty())
+                            {
+                                last_sent = files.len();
+                                if tx.send(Ok(files)).is_err() {
+                                    let _ = child.kill();
+                                    return;
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(350));
+                        }
+                        Err(e) => {
+                            last_err = format!("ffmpeg falló: {e}");
+                            break;
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                if attempt_idx + 1 < attempts.len() {
+                    continue;
+                }
+            }
+            let _ = tx.send(Err(last_err));
         });
     }
 
@@ -4537,16 +4584,27 @@ impl App {
         match std::fs::read_to_string(&path) {
             Ok(content) => match parse_srt(&content, path.to_str()) {
                 Ok(file) => {
+                    let count = file.cues.len();
                     self.warnings = file.validate();
-                    self.status = format!("{} subtítulos cargados", file.cues.len());
                     self.srt = Some(file);
                     self.selected = None;
                     self.path = Some(path.clone());
-                    self.srt_source = Some(path);
+                    self.srt_source = Some(path.clone());
                     self.stats = None;
                     self.undo.clear();
                     self.redo.clear();
-                    self.attach_project_for_source();
+                    if let Some(proj) = &mut self.project {
+                        // Cambiar el SRT dentro del proyecto abierto: se conserva
+                        // el mismo proyecto (y su audio/video), no se crea otro.
+                        proj.srt_source = Some(path.to_string_lossy().to_string());
+                        self.status = format!(
+                            "Subtítulos cambiados en este proyecto: {count} cues"
+                        );
+                        self.save_project_now();
+                    } else {
+                        self.status = format!("{count} subtítulos cargados");
+                        self.attach_project_for_source();
+                    }
                 }
                 Err(err) => self.status = format!("Error al leer el SRT: {err}"),
             },
