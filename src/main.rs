@@ -891,6 +891,7 @@ struct TimelineHits {
     drag_started: bool,
     drag_finished: bool,
     drag_edit: Option<(usize, i64, i64)>,
+    scroll_to: Option<f64>,
 }
 
 fn is_video_path(p: &Path) -> bool {
@@ -1238,6 +1239,215 @@ fn cue_colors(cue: &CueView) -> (Color32, Color32, Color32) {
     }
 }
 
+fn paint_play_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    playing: bool,
+    color: Color32,
+    scale: f32,
+) {
+    if playing {
+        let w = 4.6 * scale;
+        let h = 15.0 * scale;
+        let gap = 4.6 * scale;
+        for dx in [-gap / 2.0 - w / 2.0, gap / 2.0 + w / 2.0] {
+            let r = egui::Rect::from_center_size(center + egui::vec2(dx, 0.0), egui::vec2(w, h));
+            painter.rect_filled(r, CornerRadius::same(1), color);
+        }
+    } else {
+        let pts = vec![
+            center + egui::vec2(-4.6, -7.4) * scale,
+            center + egui::vec2(8.2, 0.0) * scale,
+            center + egui::vec2(-4.6, 7.4) * scale,
+        ];
+        painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+    }
+}
+
+fn play_pause_button(ui: &mut egui::Ui, playing: bool, enabled: bool) -> egui::Response {
+    let size = 46.0;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), sense);
+    let hovered = enabled && resp.hovered();
+    let p = ui.painter();
+    let fill = if !enabled {
+        Color32::from_rgb(40, 46, 68)
+    } else if hovered {
+        accent_hover()
+    } else {
+        accent()
+    };
+    if hovered {
+        p.circle_filled(
+            rect.center(),
+            size * 0.62,
+            Color32::from_rgba_unmultiplied(124, 108, 246, 55),
+        );
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    p.circle_filled(rect.center(), size * 0.47, fill);
+    paint_play_icon(
+        p,
+        rect.center() + egui::vec2(if playing { 0.0 } else { 1.2 }, 0.0),
+        playing,
+        if enabled { Color32::WHITE } else { dim() },
+        1.0,
+    );
+    resp
+}
+
+fn skip_cue_button(ui: &mut egui::Ui, backwards: bool, enabled: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(28.0, 28.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hovered = enabled && resp.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), hover_overlay(24));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let col = if !enabled {
+        dim()
+    } else if hovered {
+        text()
+    } else {
+        muted()
+    };
+    let c = rect.center();
+    let p = ui.painter();
+    let dir = if backwards { -1.0 } else { 1.0 };
+    let bar = egui::Rect::from_center_size(
+        egui::pos2(c.x - dir * 8.0, c.y),
+        egui::vec2(2.2, 12.0),
+    );
+    p.rect_filled(bar, CornerRadius::same(1), col);
+    let tip = egui::pos2(c.x + dir * 6.5, c.y);
+    let base_x = c.x - dir * 4.5;
+    let tri = vec![
+        tip,
+        egui::pos2(base_x, c.y - 6.2),
+        egui::pos2(base_x, c.y + 6.2),
+    ];
+    p.add(egui::Shape::convex_polygon(tri, col, Stroke::NONE));
+    resp
+}
+
+fn speaker_button(ui: &mut egui::Ui, is_muted: bool, enabled: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(30.0, 28.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hovered = enabled && resp.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), hover_overlay(24));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let col = if !enabled {
+        dim()
+    } else if is_muted {
+        WARN
+    } else {
+        muted()
+    };
+    let c = rect.center();
+    let p = ui.painter();
+    p.rect_filled(
+        egui::Rect::from_min_size(
+            egui::pos2(c.x - 7.5, c.y - 3.0),
+            egui::vec2(3.5, 6.0),
+        ),
+        CornerRadius::same(1),
+        col,
+    );
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(c.x - 4.5, c.y - 3.2),
+            egui::pos2(c.x + 0.5, c.y - 6.2),
+            egui::pos2(c.x + 0.5, c.y + 6.2),
+            egui::pos2(c.x - 4.5, c.y + 3.2),
+        ],
+        col,
+        Stroke::NONE,
+    ));
+    if is_muted {
+        let s = Stroke::new(1.4, col);
+        p.line_segment(
+            [
+                egui::pos2(c.x + 4.0, c.y - 3.0),
+                egui::pos2(c.x + 8.5, c.y + 3.0),
+            ],
+            s,
+        );
+        p.line_segment(
+            [
+                egui::pos2(c.x + 8.5, c.y - 3.0),
+                egui::pos2(c.x + 4.0, c.y + 3.0),
+            ],
+            s,
+        );
+    } else {
+        for (rad, alpha) in [(4.2f32, 170u8), (7.2, 100)] {
+            let pts: Vec<egui::Pos2> = (0..=10)
+                .map(|i| {
+                    let a = -0.85 + 1.7 * i as f32 / 10.0;
+                    egui::pos2(c.x + 2.0 + rad * a.cos(), c.y + rad * a.sin())
+                })
+                .collect();
+            p.add(egui::Shape::line(
+                pts,
+                Stroke::new(
+                    1.2,
+                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
+                ),
+            ));
+        }
+    }
+    resp
+}
+
+fn fullscreen_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), hover_overlay(24));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let col = if hovered { text() } else { muted() };
+    let c = rect.center();
+    let p = ui.painter();
+    let s = 5.5;
+    let l = 4.0;
+    let stroke = Stroke::new(1.5, col);
+    for (sx, sy) in [
+        (-1.0f32, -1.0f32),
+        (1.0, -1.0),
+        (-1.0, 1.0),
+        (1.0, 1.0),
+    ] {
+        let corner = egui::pos2(c.x + sx * s, c.y + sy * s);
+        p.line_segment(
+            [corner, egui::pos2(corner.x - sx * l, corner.y)],
+            stroke,
+        );
+        p.line_segment(
+            [corner, egui::pos2(corner.x, corner.y - sy * l)],
+            stroke,
+        );
+    }
+    resp
+}
+
 fn draw_timeline(
     ui: &mut egui::Ui,
     peaks: &[f32],
@@ -1248,9 +1458,14 @@ fn draw_timeline(
     drag: &mut Option<DragOp>,
 ) -> TimelineHits {
     let width = ui.available_width();
-    let height = 196.0;
+    let height = 214.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     let painter = ui.painter_at(rect);
+    let hover_pos = if response.hovered() {
+        ui.ctx().pointer_hover_pos()
+    } else {
+        None
+    };
 
     let dur = duration.max(0.001);
     let span = (view.1 - view.0).max(0.001);
@@ -1335,7 +1550,8 @@ fn draw_timeline(
     let mut mt = (view.0 / minor).ceil() * minor;
     while mt <= view.1 + 1e-6 {
         let x = time_to_x(mt);
-        let is_major = ((mt / step).fract()).abs() < 1e-6 || ((mt / step).fract() - 1.0).abs() < 1e-6;
+        let is_major =
+            ((mt / step).fract()).abs() < 1e-6 || ((mt / step).fract() - 1.0).abs() < 1e-6;
         let h = if is_major { 10.0 } else { 5.0 };
         painter.line_segment(
             [egui::pos2(x, ruler_y - h), egui::pos2(x, ruler_y)],
@@ -1394,9 +1610,9 @@ fn draw_timeline(
             Stroke::new(1.0, border),
             egui::StrokeKind::Inside,
         );
-        if block.width() > 18.0 {
+        if block.width() > 26.0 {
             let clipped = painter.with_clip_rect(block.shrink(1.0));
-            if block.width() > 58.0 {
+            if block.width() > 44.0 {
                 clipped.text(
                     egui::pos2(block.left() + 7.0, block.top() + 13.0),
                     Align2::LEFT_CENTER,
@@ -1405,38 +1621,40 @@ fn draw_timeline(
                     Color32::from_white_alpha(130),
                 );
             }
-            let (font_size, char_w) = if block.width() < 96.0 {
-                (10.0_f32, 5.6_f32)
-            } else if block.width() < 150.0 {
-                (11.0_f32, 6.1_f32)
-            } else {
-                (12.0_f32, 6.6_f32)
-            };
-            let chars = ((block.width() - 8.0) / char_w).max(4.0) as usize;
-            let (l1, l2) = split_two_lines(&cue.text, chars);
-            if l2.is_empty() {
-                clipped.text(
-                    egui::pos2(block.center().x, block.center().y + 4.0),
-                    Align2::CENTER_CENTER,
-                    l1,
-                    FontId::proportional(font_size),
-                    text_color,
-                );
-            } else {
-                clipped.text(
-                    egui::pos2(block.center().x, block.center().y - 5.0),
-                    Align2::CENTER_CENTER,
-                    l1,
-                    FontId::proportional(font_size),
-                    text_color,
-                );
-                clipped.text(
-                    egui::pos2(block.center().x, block.center().y + 10.0),
-                    Align2::CENTER_CENTER,
-                    l2,
-                    FontId::proportional(font_size),
-                    text_color,
-                );
+            if block.width() > 62.0 {
+                let (font_size, char_w) = if block.width() < 96.0 {
+                    (9.5_f32, 5.4_f32)
+                } else if block.width() < 150.0 {
+                    (10.5_f32, 5.9_f32)
+                } else {
+                    (12.0_f32, 6.6_f32)
+                };
+                let chars = ((block.width() - 10.0) / char_w).max(4.0) as usize;
+                let (l1, l2) = split_two_lines(&cue.text, chars);
+                if l2.is_empty() {
+                    clipped.text(
+                        egui::pos2(block.center().x, block.center().y + 4.0),
+                        Align2::CENTER_CENTER,
+                        l1,
+                        FontId::proportional(font_size),
+                        text_color,
+                    );
+                } else {
+                    clipped.text(
+                        egui::pos2(block.center().x, block.center().y - 5.0),
+                        Align2::CENTER_CENTER,
+                        l1,
+                        FontId::proportional(font_size),
+                        text_color,
+                    );
+                    clipped.text(
+                        egui::pos2(block.center().x, block.center().y + 10.0),
+                        Align2::CENTER_CENTER,
+                        l2,
+                        FontId::proportional(font_size),
+                        text_color,
+                    );
+                }
             }
         }
         if cue.selected {
@@ -1454,8 +1672,8 @@ fn draw_timeline(
         painter.text(
             lane.center(),
             Align2::CENTER_CENTER,
-            "Sin subtítulos en la vista — reducí el zoom",
-            FontId::proportional(10.0),
+            "Sin subtítulos en la vista — mové la línea de tiempo o reducí el zoom",
+            FontId::proportional(10.5),
             dim(),
         );
     }
@@ -1482,7 +1700,12 @@ fn draw_timeline(
     ] {
         let r = egui::Rect::from_min_size(egui::pos2(lx, ly - 5.0), egui::vec2(9.0, 9.0));
         painter.rect_filled(r, CornerRadius::same(2), fill);
-        painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(2),
+            Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
         painter.text(
             egui::pos2(lx + 13.0, ly),
             Align2::LEFT_CENTER,
@@ -1494,14 +1717,143 @@ fn draw_timeline(
     }
 
     // ---- hint de la línea de tiempo (sólo si hay ancho) ----
-    if width > 600.0 {
+    if width > 720.0 {
         painter.text(
             egui::pos2(rect.right() - 4.0, rect.bottom() - 8.0),
             Align2::RIGHT_BOTTOM,
-            "arrastrar el cuerpo mueve el cue · los bordes lo agrandan o achican",
-            FontId::proportional(10.0),
+            "arrastrá para mover/agrandar · rueda desplaza · Ctrl+rueda acerca",
+            FontId::proportional(9.5),
             dim(),
         );
+    }
+
+    // ---- barra de scroll horizontal (cuando hay zoom) ----
+    let max_start = (dur - span).max(0.0);
+    let mut scroll_to = None;
+    if max_start > 0.001 {
+        let sb_track = egui::Rect::from_min_max(
+            egui::pos2(inner_left, rect.bottom() - 26.0),
+            egui::pos2(inner_left + plot_w, rect.bottom() - 20.0),
+        );
+        let visible = (span / dur).clamp(0.0, 1.0) as f32;
+        let thumb_w = (sb_track.width() * visible).clamp(30.0, sb_track.width());
+        let frac = (view.0 / max_start).clamp(0.0, 1.0) as f32;
+        let thumb_x = sb_track.left() + (sb_track.width() - thumb_w) * frac;
+        let thumb = egui::Rect::from_min_size(
+            egui::pos2(thumb_x, sb_track.top()),
+            egui::vec2(thumb_w, sb_track.height()),
+        );
+        let sb_resp = ui.interact(
+            sb_track.expand2(egui::vec2(0.0, 7.0)),
+            ui.make_persistent_id("tl_scrollbar"),
+            Sense::click_and_drag(),
+        );
+        let active = sb_resp.hovered() || sb_resp.dragged();
+        painter.rect_filled(sb_track, CornerRadius::same(3), Color32::from_white_alpha(18));
+        if active {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        painter.rect_filled(
+            thumb,
+            CornerRadius::same(3),
+            if active {
+                accent_hover()
+            } else {
+                Color32::from_rgba_unmultiplied(147, 133, 255, 150)
+            },
+        );
+        if (sb_resp.clicked() || sb_resp.dragged())
+            && let Some(p) = sb_resp.interact_pointer_pos()
+        {
+            let t = ((p.x - sb_track.left() - thumb_w / 2.0)
+                / (sb_track.width() - thumb_w).max(1.0))
+            .clamp(0.0, 1.0);
+            scroll_to = Some(t as f64 * max_start);
+        }
+    }
+
+    // ---- hover: cursor, línea guía y tooltip del cue ----
+    if drag.is_none()
+        && let Some(p) = hover_pos
+        && rect.contains(p)
+        && p.y < rect.bottom() - 30.0
+    {
+        if let Some((idx, block)) = blocks.iter().rev().find(|(_, r)| r.contains(p)) {
+            let edge = 7.0;
+            let on_edge =
+                (p.x - block.left()).abs() <= edge || (block.right() - p.x).abs() <= edge;
+            ui.ctx().set_cursor_icon(if on_edge {
+                egui::CursorIcon::ResizeHorizontal
+            } else {
+                egui::CursorIcon::Grab
+            });
+            if let Some(cue) = cues.iter().find(|c| c.idx == *idx) {
+                let label = if block.width() < 150.0 {
+                    format!(
+                        "{} · {} → {}  {}",
+                        cue.idx + 1,
+                        ms_to_timestamp(cue.start),
+                        ms_to_timestamp(cue.end),
+                        cue.text
+                    )
+                } else {
+                    format!(
+                        "{} → {}",
+                        ms_to_timestamp(cue.start),
+                        ms_to_timestamp(cue.end)
+                    )
+                };
+                let font = FontId::proportional(10.5);
+                let fitted = fit_text(&painter, &label, font.clone(), 320.0);
+                let tw = painter
+                    .layout_no_wrap(fitted.clone(), font.clone(), text())
+                    .size()
+                    .x
+                    + 18.0;
+                let tx = (p.x + 12.0).clamp(rect.left() + 4.0, (rect.right() - tw - 4.0).max(rect.left() + 4.0));
+                let ty = (p.y - 30.0).max(rect.top() + 4.0);
+                let trect = egui::Rect::from_min_size(egui::pos2(tx, ty), egui::vec2(tw, 22.0));
+                painter.rect_filled(trect, CornerRadius::same(6), Color32::from_black_alpha(228));
+                painter.rect_stroke(
+                    trect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, border()),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    egui::pos2(trect.left() + 9.0, trect.center().y),
+                    Align2::LEFT_CENTER,
+                    fitted,
+                    font,
+                    text(),
+                );
+            }
+        } else if p.y > lane_top - 4.0 && p.y < lane_bottom + 6.0 {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let hx = p.x.clamp(inner_left, inner_left + plot_w);
+            painter.line_segment(
+                [egui::pos2(hx, ruler_y), egui::pos2(hx, lane_bottom)],
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(147, 133, 255, 70),
+                ),
+            );
+            let t = view.0 + ((hx - inner_left) / plot_w) as f64 * span;
+            let label = ms_to_timestamp((t * 1000.0) as i64);
+            let galley = painter.layout_no_wrap(label, FontId::monospace(9.5), text());
+            let w = galley.size().x + 12.0;
+            let lx = (hx - w / 2.0).clamp(rect.left() + 2.0, (rect.right() - w - 2.0).max(rect.left() + 2.0));
+            let pill_rect = egui::Rect::from_min_size(
+                egui::pos2(lx, rect.bottom() - 44.0),
+                egui::vec2(w, 16.0),
+            );
+            painter.rect_filled(pill_rect, CornerRadius::same(8), Color32::from_black_alpha(210));
+            painter.galley(
+                egui::pos2(lx + 6.0, pill_rect.center().y - galley.size().y / 2.0),
+                galley,
+                text(),
+            );
+        }
     }
 
     // ---- playhead over both lanes ----
@@ -1586,6 +1938,15 @@ fn draw_timeline(
         ));
     }
 
+    // Scrub: arrastrar en vacío mueve el cabezal.
+    if response.dragged()
+        && drag.is_none()
+        && let Some(p) = response.interact_pointer_pos()
+        && p.y < rect.bottom() - 30.0
+    {
+        seek_to = Some(time_at_x(p.x));
+    }
+
     if response.drag_stopped() {
         if drag.is_some() {
             drag_finished = true;
@@ -1595,11 +1956,21 @@ fn draw_timeline(
 
     if response.clicked()
         && let Some(p) = response.interact_pointer_pos()
+        && p.y < rect.bottom() - 30.0
     {
         if let Some((idx, _)) = blocks.iter().find(|(_, r)| r.contains(p)) {
             select_cue = Some(*idx);
-        } else {
+        } else if p.y > lane_top - 4.0 && p.y < lane_bottom + 6.0 {
             seek_to = Some(time_at_x(p.x));
+        }
+    }
+    if response.double_clicked()
+        && let Some(p) = response.interact_pointer_pos()
+        && let Some((idx, _)) = blocks.iter().find(|(_, r)| r.contains(p))
+    {
+        select_cue = Some(*idx);
+        if let Some(cue) = cues.iter().find(|c| c.idx == *idx) {
+            seek_to = Some(cue.start as f64 / 1000.0);
         }
     }
     TimelineHits {
@@ -1609,6 +1980,7 @@ fn draw_timeline(
         drag_started,
         drag_finished,
         drag_edit,
+        scroll_to,
     }
 }
 
@@ -1722,6 +2094,8 @@ struct App {
     local_pos: f64,
     loop_enabled: bool,
     zoom: f32,
+    tl_start: f64,
+    list_scroll: Option<usize>,
     warnings: Vec<String>,
     selected: Option<usize>,
     status: String,
@@ -1802,6 +2176,8 @@ impl Default for App {
             local_pos: 0.0,
             loop_enabled: false,
             zoom: 1.0,
+            tl_start: 0.0,
+            list_scroll: None,
             warnings: Vec::new(),
             selected: None,
             status: "Abrí un archivo .SRT para empezar".to_string(),
@@ -1905,43 +2281,53 @@ impl App {
         });
     }
 
-    fn player_cluster(&mut self, ui: &mut egui::Ui, has_audio: bool, pos: f64) {
-        ui.add_enabled_ui(has_audio, |ui| {
-            if ghost_button(ui, "⏮ 2 s").on_hover_text("2 s antes").clicked() {
-                self.seek(pos - 2.0);
-            }
-            let label = if self.is_playing() { "⏸" } else { "▶" };
-            let play = egui::Button::new(RichText::new(label).size(17.0).color(Color32::WHITE))
-                .fill(accent())
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(23))
-                .min_size(egui::vec2(46.0, 46.0));
-            if ui
-                .add(play)
-                .on_hover_text("Reproducir / pausar (Espacio)")
+    fn player_cluster(&mut self, ui: &mut egui::Ui, has_audio: bool, _pos: f64) {
+        let enabled = has_audio && !self.running();
+        if skip_cue_button(ui, true, enabled)
+            .on_hover_text("Subtítulo anterior")
+            .clicked()
+        {
+            self.jump_cue(false);
+        }
+        ui.add_enabled_ui(enabled, |ui| {
+            if ghost_button(ui, "−2 s")
+                .on_hover_text("Retroceder 2 s (←)")
                 .clicked()
             {
-                self.toggle_play();
-            }
-            if ghost_button(ui, "2 s ⏭").on_hover_text("2 s después").clicked() {
-                self.seek(pos + 2.0);
+                self.seek(self.playhead() - 2.0);
             }
         });
+        let playing = self.is_playing();
+        if play_pause_button(ui, playing, enabled)
+            .on_hover_text("Reproducir / pausar (Espacio)")
+            .clicked()
+        {
+            self.toggle_play();
+        }
+        ui.add_enabled_ui(enabled, |ui| {
+            if ghost_button(ui, "+2 s")
+                .on_hover_text("Avanzar 2 s (→)")
+                .clicked()
+            {
+                self.seek(self.playhead() + 2.0);
+            }
+        });
+        if skip_cue_button(ui, false, enabled)
+            .on_hover_text("Subtítulo siguiente")
+            .clicked()
+        {
+            self.jump_cue(true);
+        }
     }
 
     fn player_fullscreen_button(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new(if full { "⤢" } else { "⛶" }).size(12.0).color(muted()),
-                )
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0, border()))
-                .corner_radius(CornerRadius::same(15))
-                .min_size(egui::vec2(30.0, 30.0)),
-            )
-            .on_hover_text("Pantalla completa")
+        if fullscreen_button(ui)
+            .on_hover_text(if full {
+                "Salir de pantalla completa (F11)"
+            } else {
+                "Pantalla completa (F11)"
+            })
             .clicked()
         {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
@@ -1949,24 +2335,18 @@ impl App {
     }
 
     fn player_volume_speed(&mut self, ui: &mut egui::Ui, has_audio: bool) {
-        ui.add_enabled_ui(has_audio, |ui| {
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(if self.muted { "🔇" } else { "🔊" }).size(12.0),
-                    )
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE),
-                )
-                .on_hover_text("Silenciar")
-                .clicked()
-            {
-                self.muted = !self.muted;
-                self.apply_volume();
-            }
+        let volume_enabled = has_audio && !self.running();
+        if speaker_button(ui, self.muted, volume_enabled)
+            .on_hover_text("Silenciar / activar sonido")
+            .clicked()
+        {
+            self.muted = !self.muted;
+            self.apply_volume();
+        }
+        ui.add_enabled_ui(volume_enabled, |ui| {
             let before = self.volume;
             ui.add_sized(
-                [60.0, 16.0],
+                [72.0, 18.0],
                 egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false),
             );
             if (self.volume - before).abs() > f32::EPSILON {
@@ -2606,6 +2986,14 @@ impl App {
         ui.add_space(6.0);
         ui.label(
             RichText::new(
+                "Se usa solo cuando tocás «☁ Transcribir con Groq» en Generar SRT (IA de texto). No se usa para alinear ni para el Whisper local.",
+            )
+            .size(10.5)
+            .color(dim()),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
                 "Whisper large en la nube: más preciso y sin CPU ni descarga. Límites gratis: ~2 h de audio por hora y ~8 h por día.",
             )
             .size(10.5)
@@ -2843,10 +3231,15 @@ impl App {
     fn settings_section_atajos(&mut self, ui: &mut egui::Ui) {
         let shortcuts = [
             ("Reproducir / pausar", "Espacio"),
-            ("Cue anterior / siguiente", "↑ ↓"),
-            ("Loop del cue", "L"),
+            ("Seleccionar cue anterior / siguiente", "↑ ↓"),
+            ("Retroceder / avanzar 2 s", "← →"),
+            ("Ir al inicio / final", "Inicio / Fin"),
             ("Partir en el cabezal", "S"),
             ("Agregar / partir", "N"),
+            ("Loop del cue", "L"),
+            ("Pantalla completa", "F11"),
+            ("Desplazar la línea de tiempo", "Rueda"),
+            ("Zoom de la línea de tiempo", "Ctrl + rueda"),
             ("Borrar cue", "Supr"),
             ("Deshacer / rehacer", "Ctrl+Z / Ctrl+Y"),
             ("Copiar / pegar", "Ctrl+C / Ctrl+V"),
@@ -2856,7 +3249,7 @@ impl App {
         if ui.available_width() >= 420.0 {
             let col_w = (ui.available_width() - 16.0) / 2.0;
             ui.horizontal_top(|ui| {
-                for chunk in shortcuts.chunks(5) {
+                for chunk in shortcuts.chunks(8) {
                     ui.allocate_ui_with_layout(
                         egui::vec2(col_w, 10.0),
                         egui::Layout::top_down(egui::Align::Min),
@@ -3943,6 +4336,7 @@ impl App {
         self.local_pos = 0.0;
         self.duration = 0.0;
         self.zoom = 1.0;
+        self.tl_start = 0.0;
         self.status = format!("Decodificando audio: {}", path.display());
         self.stage = "Decodificando audio…".to_string();
         if let Some(proj) = &mut self.project {
@@ -3961,8 +4355,9 @@ impl App {
 
     fn install_audio(&mut self, samples: Vec<f32>, peaks: Vec<f32>) {
         self.duration = samples.len() as f64 / 16_000.0;
-        // zoom inicial: ventana de ~10 s sobre los cues (no todo el audio)
-        self.zoom = (self.duration as f32 / 10.0).clamp(1.0, 16.0);
+        // zoom inicial: ventana de ~45 s (legible, con scroll horizontal)
+        self.zoom = (self.duration as f32 / 45.0).clamp(1.0, 8.0);
+        self.tl_start = 0.0;
         let samples = Arc::new(samples);
         self.local_pos = 0.0;
         match Player::new(samples.as_ref().clone(), 16_000) {
@@ -4000,6 +4395,12 @@ impl App {
         match &self.player {
             Some(p) => p.seek(s),
             None => self.local_pos = s,
+        }
+        if self.zoom > 1.01 && self.duration > 0.0 {
+            let span = (self.duration / self.zoom as f64).min(self.duration);
+            if s < self.tl_start || s > self.tl_start + span {
+                self.tl_start = (s - span * 0.5).clamp(0.0, (self.duration - span).max(0.0));
+            }
         }
     }
 
@@ -4042,13 +4443,101 @@ impl App {
             return (0.0, dur);
         }
         let span = (dur / self.zoom as f64).min(dur);
-        let center = self
-            .selected
-            .and_then(|i| self.srt.as_ref().and_then(|s| s.cues.get(i)))
-            .map(|c| (c.start_ms + c.end_ms) as f64 / 2000.0)
-            .unwrap_or(self.playhead());
-        let start = (center - span / 2.0).clamp(0.0, dur - span);
+        let start = self.tl_start.clamp(0.0, (dur - span).max(0.0));
         (start, start + span)
+    }
+
+    fn timeline_span(&self) -> f64 {
+        let dur = self.duration.max(0.001);
+        if self.zoom <= 1.01 {
+            dur
+        } else {
+            (dur / self.zoom as f64).min(dur)
+        }
+    }
+
+    fn timeline_scroll_to(&mut self, start: f64) {
+        let dur = self.duration.max(0.001);
+        let span = self.timeline_span();
+        self.tl_start = start.clamp(0.0, (dur - span).max(0.0));
+    }
+
+    fn timeline_zoom_to(&mut self, zoom: f32, anchor: Option<f64>) {
+        let dur = self.duration.max(0.001);
+        let old_span = self.timeline_span();
+        let anchor = anchor.unwrap_or_else(|| self.playhead());
+        let old_start = self.tl_start.clamp(0.0, (dur - old_span).max(0.0));
+        let frac = if old_span > 0.0 {
+            ((anchor - old_start) / old_span).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self.zoom = zoom.clamp(1.0, 32.0);
+        let new_span = self.timeline_span();
+        let new_start = anchor - frac * new_span;
+        self.tl_start = new_start.clamp(0.0, (dur - new_span).max(0.0));
+    }
+
+    /// Muestra el cue en la lista y, si el zoom lo deja fuera, mueve la línea de tiempo.
+    fn reveal_cue(&mut self, idx: usize) {
+        self.list_scroll = Some(idx);
+        self.reveal_cue_in_timeline(idx);
+    }
+
+    fn reveal_cue_in_timeline(&mut self, idx: usize) {
+        if self.zoom <= 1.01 || self.duration <= 0.0 {
+            return;
+        }
+        let span = self.timeline_span();
+        if let Some(cue) = self.srt.as_ref().and_then(|s| s.cues.get(idx)) {
+            let a = cue.start_ms as f64 / 1000.0;
+            let b = cue.end_ms as f64 / 1000.0;
+            if a < self.tl_start || b > self.tl_start + span {
+                let center = (a + b) / 2.0;
+                self.timeline_scroll_to(center - span / 2.0);
+            }
+        }
+    }
+
+    fn jump_cue(&mut self, forward: bool) {
+        let Some(srt) = &self.srt else { return };
+        let pos_ms = (self.playhead() * 1000.0).round() as i64;
+        let target = if forward {
+            srt.cues
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.start_ms > pos_ms + 20)
+                .map(|(i, c)| (i, c.start_ms))
+        } else {
+            srt.cues
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, c)| c.start_ms < pos_ms - 60)
+                .map(|(i, c)| (i, c.start_ms))
+        };
+        if let Some((i, start_ms)) = target {
+            self.selected = Some(i);
+            self.seek(start_ms as f64 / 1000.0);
+            self.refresh_loop();
+            self.reveal_cue(i);
+        }
+    }
+
+    fn select_cue_step(&mut self, delta: isize) {
+        let Some(srt) = &self.srt else { return };
+        let n = srt.cues.len();
+        if n == 0 {
+            return;
+        }
+        let idx = match self.selected {
+            Some(i) => (i as isize + delta).clamp(0, n as isize - 1) as usize,
+            None if delta >= 0 => 0,
+            None => n - 1,
+        };
+        self.selected = Some(idx);
+        self.refresh_loop();
+        self.reveal_cue(idx);
     }
 
     fn export_to(&mut self, path: PathBuf, vtt: bool) {
@@ -5149,29 +5638,22 @@ impl eframe::App for App {
                         }
                     }
                     egui::Key::N => self.add_cue_here(),
-                    egui::Key::ArrowUp => {
-                        if let Some(srt) = &self.srt {
-                            let n = srt.cues.len();
-                            if n > 0 {
-                                self.selected = Some(match self.selected {
-                                    Some(i) if i > 0 => i - 1,
-                                    _ => 0,
-                                });
-                                self.refresh_loop();
-                            }
-                        }
+                    egui::Key::ArrowUp => self.select_cue_step(-1),
+                    egui::Key::ArrowDown => self.select_cue_step(1),
+                    egui::Key::ArrowLeft => {
+                        let p = self.playhead();
+                        self.seek(p - 2.0);
                     }
-                    egui::Key::ArrowDown => {
-                        if let Some(srt) = &self.srt {
-                            let n = srt.cues.len();
-                            if n > 0 {
-                                self.selected = Some(match self.selected {
-                                    Some(i) if i + 1 < n => i + 1,
-                                    _ => n - 1,
-                                });
-                                self.refresh_loop();
-                            }
-                        }
+                    egui::Key::ArrowRight => {
+                        let p = self.playhead();
+                        self.seek(p + 2.0);
+                    }
+                    egui::Key::Home => self.seek(0.0),
+                    egui::Key::End => self.seek(self.duration),
+                    egui::Key::F11 => {
+                        let full = ctx
+                            .input(|i| i.viewport().fullscreen.unwrap_or(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
                     }
                     egui::Key::L => {
                         self.loop_enabled = !self.loop_enabled;
@@ -5569,7 +6051,7 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::new()
                     .fill(glass(transparent, 7, 10, 20, 255))
-                    .inner_margin(egui::Margin::symmetric(18, 14)),
+                    .inner_margin(egui::Margin::symmetric(22, 16)),
             )
             .show(ui, |ui| {
                 if self.settings.theme != "light" {
@@ -5662,6 +6144,32 @@ impl eframe::App for App {
                                     .size(11.0)
                                     .color(dim()),
                             );
+                            if self.audio.is_some() {
+                                ui.add_space(16.0);
+                                let name = self
+                                    .audio
+                                    .as_ref()
+                                    .and_then(|a| a.file_name())
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("");
+                                ui.label(
+                                    RichText::new(format!("Audio cargado: {name}"))
+                                        .size(11.5)
+                                        .color(muted()),
+                                );
+                                ui.add_space(6.0);
+                                ui.add_enabled_ui(self.rx.is_none(), |ui| {
+                                    if primary_button(ui, "Generar SRT con Whisper").clicked()
+                                        && let Some(a) = self.audio.clone()
+                                    {
+                                        self.start_local_srt(a, None, false);
+                                    }
+                                });
+                                if self.rx.is_some() {
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new(&self.stage).size(11.0).color(muted()));
+                                }
+                            }
                             if !self.projects.is_empty() {
                                 ui.add_space(24.0);
                                 ui.label(RichText::new("PROYECTOS").size(10.0).color(dim()).strong());
@@ -5860,6 +6368,14 @@ impl eframe::App for App {
                             .map(|c| c.text.clone())
                     })
                 };
+                if self.is_playing() && self.zoom > 1.01 && self.duration > 0.0 {
+                    let (v0, v1) = self.wave_view();
+                    let span = v1 - v0;
+                    if pos > v1 - span * 0.03 || pos < v0 {
+                        self.tl_start = (pos - span * 0.18)
+                            .clamp(0.0, (self.duration - span).max(0.0));
+                    }
+                }
                 let view = self.wave_view();
                 let cue_views: Vec<CueView> = self
                     .srt
@@ -5881,13 +6397,14 @@ impl eframe::App for App {
                     .unwrap_or_default();
 
                 let full_h = ui.available_height();
-                let row_h = (full_h - 24.0 - 220.0).clamp(220.0, 620.0);
+                let row_h = (full_h - 24.0 - 260.0).clamp(200.0, 580.0);
 
-                let mut cue_cmd: Option<u8> = None;
                 ui.horizontal_top(|ui| {
                     // ---- centro: reproductor | subtítulos  y  línea de tiempo abajo ----
                     let center_w = ui.available_width();
-                    let col_w = ((center_w - 10.0) / 2.0).max(200.0);
+                    let col_gap = 12.0;
+                    let col1_w = ((center_w - col_gap) * 0.47).max(220.0);
+                    let col2_w = (center_w - col_gap - col1_w).max(220.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(center_w, full_h),
                         egui::Layout::top_down(egui::Align::Min),
@@ -5896,19 +6413,41 @@ impl eframe::App for App {
                             ui.horizontal_top(|ui| {
                                 // ---- reproductor ----
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(col_w, row_h),
+                                    egui::vec2(col1_w, row_h),
                                     egui::Layout::top_down(egui::Align::Min),
                                     |ui| {
-                                        ui.set_width(col_w);
+                                        ui.set_width(col1_w);
                                         card_frame(transparent).show(ui, |ui| {
-                                            ui.set_min_width(col_w - 26.0);
-                                            ui.set_max_width(col_w - 26.0);
-                                            let screen_h = (row_h - 152.0).max(110.0);
-                                            let (rect, _) = ui.allocate_exact_size(
+                                            ui.set_min_width(col1_w - 26.0);
+                                            ui.set_max_width(col1_w - 26.0);
+                                            let compact_player = col1_w - 26.0 < 620.0;
+                                            let screen_h = (row_h
+                                                - if compact_player { 206.0 } else { 152.0 })
+                                            .max(110.0);
+                                            let (rect, preview_resp) = ui.allocate_exact_size(
                                                 egui::vec2(ui.available_width(), screen_h),
-                                                Sense::hover(),
+                                                Sense::click(),
                                             );
+                                            let has_media =
+                                                self.audio.is_some() || self.video.is_some();
+                                            let can_play = self.player.is_some();
+                                            if preview_resp.hovered() && can_play {
+                                                ui.ctx()
+                                                    .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            if preview_resp.clicked() && can_play {
+                                                self.toggle_play();
+                                            }
+                                            if preview_resp.double_clicked() {
+                                                let full = ui.ctx().input(|i| {
+                                                    i.viewport().fullscreen.unwrap_or(false)
+                                                });
+                                                ui.ctx().send_viewport_cmd(
+                                                    ViewportCommand::Fullscreen(!full),
+                                                );
+                                            }
                                             let painter = ui.painter_at(rect);
+                                            let playing = self.is_playing();
                                             painter.rect_filled(
                                                 rect,
                                                 CornerRadius::same(12),
@@ -5920,6 +6459,7 @@ impl eframe::App for App {
                                                 Stroke::new(1.0, border()),
                                                 egui::StrokeKind::Inside,
                                             );
+                                            let mut media_open_clicked = false;
                                             if let Some((_, tex)) = &self.video_texture {
                                                 let res = tex.resolution();
                                                 let aspect =
@@ -5959,26 +6499,123 @@ impl eframe::App for App {
                                                     FontId::proportional(12.0),
                                                     dim(),
                                                 );
-                                            }
-                                            if let Some(v) = &self.video {
-                                                let name = v
-                                                    .file_name()
-                                                    .and_then(|n| n.to_str())
-                                                    .unwrap_or("")
-                                                    .to_string();
+                                            } else if self.audio.is_some() {
+                                                // Vista «now playing» para proyectos sólo de audio.
+                                                let mid = rect.center().y - 4.0;
+                                                let max_half =
+                                                    (rect.height() * 0.27).clamp(28.0, 84.0);
+                                                if !self.peaks.is_empty() && self.duration > 0.0 {
+                                                    let plot_l = rect.left() + 20.0;
+                                                    let plot_w =
+                                                        (rect.width() - 40.0).max(1.0);
+                                                    let pitch = 5.0_f32;
+                                                    let cols = (plot_w / pitch).floor().max(1.0)
+                                                        as usize;
+                                                    let frac = (pos
+                                                        / self.duration.max(0.001))
+                                                    .clamp(0.0, 1.0);
+                                                    for c in 0..cols {
+                                                        let t = (c as f32 + 0.5) / cols as f32;
+                                                        let idx = ((t
+                                                            * self.peaks.len() as f32)
+                                                            as usize)
+                                                        .min(self.peaks.len().saturating_sub(1));
+                                                        let amp =
+                                                            self.peaks[idx].clamp(0.0, 1.0);
+                                                        let half =
+                                                            (amp * max_half).max(2.0);
+                                                        let x = plot_l + c as f32 * pitch;
+                                                        let col = if t <= frac as f32 {
+                                                            WAVE_PLAYED
+                                                        } else {
+                                                            Color32::from_rgba_unmultiplied(
+                                                                120, 130, 160, 90,
+                                                            )
+                                                        };
+                                                        let r = egui::Rect::from_min_max(
+                                                            egui::pos2(x, mid - half),
+                                                            egui::pos2(x + 3.0, mid + half),
+                                                        );
+                                                        painter.rect_filled(
+                                                            r,
+                                                            CornerRadius::same(2),
+                                                            col,
+                                                        );
+                                                    }
+                                                    let px = plot_l + plot_w * frac as f32;
+                                                    painter.line_segment(
+                                                        [
+                                                            egui::pos2(
+                                                                px,
+                                                                mid - max_half - 8.0,
+                                                            ),
+                                                            egui::pos2(
+                                                                px,
+                                                                mid + max_half + 8.0,
+                                                            ),
+                                                        ],
+                                                        Stroke::new(1.5, PLAYHEAD),
+                                                    );
+                                                }
+                                            } else {
+                                                let cy = rect.center().y - 30.0;
                                                 painter.text(
-                                                    egui::pos2(rect.left() + 10.0, rect.top() + 10.0),
+                                                    egui::pos2(rect.center().x, cy),
+                                                    Align2::CENTER_CENTER,
+                                                    "Sin audio ni video",
+                                                    bold(14.0),
+                                                    text(),
+                                                );
+                                                painter.text(
+                                                    egui::pos2(rect.center().x, cy + 20.0),
+                                                    Align2::CENTER_CENTER,
+                                                    "Abrí un archivo para reproducir y ver la onda",
+                                                    FontId::proportional(11.0),
+                                                    muted(),
+                                                );
+                                            }
+
+                                            if has_media {
+                                                let label = if let Some(v) = &self.video {
+                                                    format!(
+                                                        "VIDEO · {}",
+                                                        v.file_name()
+                                                            .and_then(|n| n.to_str())
+                                                            .unwrap_or("")
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "AUDIO · {}",
+                                                        self.audio
+                                                            .as_ref()
+                                                            .and_then(|a| a.file_name())
+                                                            .and_then(|n| n.to_str())
+                                                            .unwrap_or("")
+                                                    )
+                                                };
+                                                let clip = painter.with_clip_rect(rect.shrink(8.0));
+                                                let fitted = fit_text(
+                                                    &clip,
+                                                    &label,
+                                                    FontId::proportional(9.5),
+                                                    (rect.width() - 130.0).max(80.0),
+                                                );
+                                                painter.text(
+                                                    egui::pos2(
+                                                        rect.left() + 12.0,
+                                                        rect.top() + 12.0,
+                                                    ),
                                                     Align2::LEFT_TOP,
-                                                    format!("VIDEO · {name}"),
+                                                    fitted,
                                                     FontId::proportional(9.5),
                                                     Color32::from_rgba_unmultiplied(
-                                                        238, 241, 248, 170,
+                                                        238, 241, 248, 175,
                                                     ),
                                                 );
                                                 painter.text(
                                                     egui::pos2(
-                                                        rect.right() - 10.0,
-                                                        rect.top() + 10.0,
+                                                        rect.right() - 12.0,
+                                                        rect.top() + 12.0,
                                                     ),
                                                     Align2::RIGHT_TOP,
                                                     ms_to_timestamp((pos * 1000.0) as i64),
@@ -5986,72 +6623,103 @@ impl eframe::App for App {
                                                     Color32::from_rgb(254, 205, 211),
                                                 );
                                             }
+
                                             if let Some(text) = &active_text {
                                                 let bar = egui::Rect::from_min_max(
                                                     egui::pos2(
-                                                        rect.left() + rect.width() * 0.07,
-                                                        rect.bottom() - 46.0,
+                                                        rect.left() + rect.width() * 0.06,
+                                                        rect.bottom() - 48.0,
                                                     ),
                                                     egui::pos2(
-                                                        rect.right() - rect.width() * 0.07,
+                                                        rect.right() - rect.width() * 0.06,
                                                         rect.bottom() - 12.0,
                                                     ),
                                                 );
                                                 painter.rect_filled(
                                                     bar,
                                                     CornerRadius::same(8),
-                                                    Color32::from_black_alpha(180),
+                                                    Color32::from_black_alpha(185),
                                                 );
                                                 let clipped = painter.with_clip_rect(bar.shrink(4.0));
-                                                clipped.text(
-                                                    bar.center(),
-                                                    Align2::CENTER_CENTER,
-                                                    text,
-                                                    FontId::proportional(15.0),
-                                                    Color32::WHITE,
-                                                );
-                                            } else if self.video.is_none() {
-                                                let cy = rect.center().y - 26.0;
-                                                painter.circle_filled(
-                                                    egui::pos2(rect.center().x, cy),
-                                                    24.0,
-                                                    accent(),
-                                                );
-                                                painter.text(
-                                                    egui::pos2(rect.center().x, cy),
-                                                    Align2::CENTER_CENTER,
-                                                    "▶",
-                                                    FontId::proportional(16.0),
-                                                    Color32::WHITE,
-                                                );
-                                                if self.audio.is_none() {
-                                                    painter.text(
-                                                        egui::pos2(
-                                                            rect.center().x,
-                                                            cy + 40.0,
-                                                        ),
+                                                let chars = ((bar.width() - 20.0) / 7.6).max(10.0) as usize;
+                                                let (l1, l2) = split_two_lines(text, chars);
+                                                if l2.is_empty() {
+                                                    clipped.text(
+                                                        bar.center(),
                                                         Align2::CENTER_CENTER,
-                                                        "Sin audio ni video",
-                                                        bold(14.0),
-                                                        text(),
+                                                        l1,
+                                                        bold(15.0),
+                                                        Color32::WHITE,
                                                     );
-                                                    painter.text(
-                                                        egui::pos2(
-                                                            rect.center().x,
-                                                            cy + 60.0,
-                                                        ),
+                                                } else {
+                                                    clipped.text(
+                                                        egui::pos2(bar.center().x, bar.center().y - 9.0),
                                                         Align2::CENTER_CENTER,
-                                                        "Abrí un archivo para reproducir y ver la onda",
-                                                        FontId::proportional(11.0),
-                                                        muted(),
+                                                        l1,
+                                                        bold(13.5),
+                                                        Color32::WHITE,
+                                                    );
+                                                    clipped.text(
+                                                        egui::pos2(bar.center().x, bar.center().y + 9.0),
+                                                        Align2::CENTER_CENTER,
+                                                        l2,
+                                                        bold(13.5),
+                                                        Color32::WHITE,
                                                     );
                                                 }
                                             }
+
+                                            if has_media
+                                                && can_play
+                                                && (!playing || preview_resp.hovered())
+                                            {
+                                                let c = rect.center()
+                                                    + egui::vec2(
+                                                        0.0,
+                                                        if active_text.is_some()
+                                                            && self.video.is_none()
+                                                        {
+                                                            -6.0
+                                                        } else {
+                                                            0.0
+                                                        },
+                                                    );
+                                                painter.circle_filled(
+                                                    c,
+                                                    26.0,
+                                                    Color32::from_black_alpha(
+                                                        if preview_resp.hovered() {
+                                                            150
+                                                        } else {
+                                                            110
+                                                        },
+                                                    ),
+                                                );
+                                                painter.circle_stroke(
+                                                    c,
+                                                    26.0,
+                                                    Stroke::new(
+                                                        1.2,
+                                                        Color32::from_white_alpha(110),
+                                                    ),
+                                                );
+                                                paint_play_icon(
+                                                    &painter,
+                                                    c + egui::vec2(
+                                                        if playing { 0.0 } else { 1.2 },
+                                                        0.0,
+                                                    ),
+                                                    playing,
+                                                    Color32::WHITE,
+                                                    1.05,
+                                                );
+                                            }
+
                                             if self.audio.is_none() && self.video.is_none() {
                                                 let btn_rect = egui::Rect::from_center_size(
                                                     egui::pos2(
                                                         rect.center().x,
-                                                        rect.center().y + 70.0,
+                                                        rect.center().y + 62.0,
                                                     ),
                                                     egui::vec2(172.0, 30.0),
                                                 );
@@ -6063,20 +6731,23 @@ impl eframe::App for App {
                                                 .fill(Color32::TRANSPARENT)
                                                 .stroke(Stroke::new(1.0, border()))
                                                 .corner_radius(CornerRadius::same(15));
-                                                if ui.put(btn_rect, btn).clicked()
-                                                    && let Some(path) = rfd::FileDialog::new()
-                                                        .add_filter(
-                                                            "Audio o video",
-                                                            &[
-                                                                "wav", "mp3", "flac", "ogg",
-                                                                "m4a", "mp4", "mkv", "webm",
-                                                                "mov", "avi",
-                                                            ],
-                                                        )
-                                                        .pick_file()
-                                                {
-                                                    self.open_media(path);
+                                                if ui.put(btn_rect, btn).clicked() {
+                                                    media_open_clicked = true;
                                                 }
+                                            }
+                                            if media_open_clicked
+                                                && let Some(path) = rfd::FileDialog::new()
+                                                    .add_filter(
+                                                        "Audio o video",
+                                                        &[
+                                                            "wav", "mp3", "flac", "ogg",
+                                                            "m4a", "mp4", "mkv", "webm",
+                                                            "mov", "avi",
+                                                        ],
+                                                    )
+                                                    .pick_file()
+                                            {
+                                                self.open_media(path);
                                             }
 
                                             ui.add_space(8.0);
@@ -6084,21 +6755,34 @@ impl eframe::App for App {
                                             let dur = self.duration.max(0.001);
                                             let frac = (pos / dur).clamp(0.0, 1.0) as f32;
                                             ui.horizontal(|ui| {
-                                                ui.label(RichText::new(ms_to_timestamp((pos * 1000.0) as i64)).size(10.5).monospace().color(text()));
+                                                ui.spacing_mut().item_spacing.x = 10.0;
+                                                ui.label(
+                                                    RichText::new(ms_to_timestamp((pos * 1000.0) as i64))
+                                                        .size(11.0)
+                                                        .monospace()
+                                                        .color(text()),
+                                                );
                                                 let bar_w = (ui.available_width() - 92.0).max(80.0);
-                                                let (track_rect, track_resp) = ui.allocate_exact_size(egui::vec2(bar_w, 16.0), Sense::click_and_drag());
+                                                let (track_rect, track_resp) = ui.allocate_exact_size(
+                                                    egui::vec2(bar_w, 22.0),
+                                                    Sense::click_and_drag(),
+                                                );
+                                                let hovered = track_resp.hovered() || track_resp.dragged();
+                                                if hovered {
+                                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                }
                                                 let tp = ui.painter_at(track_rect);
                                                 let rail = egui::Rect::from_min_max(
-                                                    egui::pos2(track_rect.left(), track_rect.center().y - 4.0),
-                                                    egui::pos2(track_rect.right(), track_rect.center().y + 4.0),
+                                                    egui::pos2(track_rect.left(), track_rect.center().y - 3.0),
+                                                    egui::pos2(track_rect.right(), track_rect.center().y + 3.0),
                                                 );
-                                                tp.rect_filled(rail, CornerRadius::same(4), Color32::from_rgb(26, 33, 51));
+                                                tp.rect_filled(rail, CornerRadius::same(3), Color32::from_rgb(26, 33, 51));
                                                 let fill = egui::Rect::from_min_max(
                                                     rail.left_top(),
                                                     egui::pos2(rail.left() + rail.width() * frac, rail.bottom()),
                                                 );
                                                 if frac > 0.0 {
-                                                    tp.rect_filled(fill, CornerRadius::same(4), WAVE_PLAYED);
+                                                    tp.rect_filled(fill, CornerRadius::same(3), WAVE_PLAYED);
                                                 }
                                                 if self.duration > 0.0 {
                                                     for cv in &cue_views {
@@ -6106,40 +6790,59 @@ impl eframe::App for App {
                                                         let x = rail.left() + rail.width() * fx;
                                                         tp.line_segment(
                                                             [egui::pos2(x, rail.top() - 3.0), egui::pos2(x, rail.bottom() + 3.0)],
-                                                            Stroke::new(1.0, Color32::from_white_alpha(50)),
+                                                            Stroke::new(1.0, Color32::from_white_alpha(42)),
                                                         );
                                                     }
                                                 }
                                                 let kx = rail.left() + rail.width() * frac;
-                                                tp.circle_filled(egui::pos2(kx, rail.center().y), 10.0, Color32::from_rgba_unmultiplied(124, 108, 246, 70));
-                                                tp.circle_filled(egui::pos2(kx, rail.center().y), 6.5, Color32::WHITE);
+                                                let r_glow = if hovered { 12.0 } else { 10.0 };
+                                                tp.circle_filled(
+                                                    egui::pos2(kx, rail.center().y),
+                                                    r_glow,
+                                                    Color32::from_rgba_unmultiplied(124, 108, 246, 70),
+                                                );
+                                                tp.circle_filled(
+                                                    egui::pos2(kx, rail.center().y),
+                                                    if hovered { 7.5 } else { 6.5 },
+                                                    Color32::WHITE,
+                                                );
                                                 if (track_resp.clicked() || track_resp.dragged())
                                                     && let Some(p0) = track_resp.interact_pointer_pos()
                                                 {
                                                     let f = ((p0.x - rail.left()) / rail.width().max(1.0)).clamp(0.0, 1.0);
                                                     self.seek(f as f64 * self.duration);
                                                 }
-                                                ui.label(RichText::new(ms_to_timestamp((self.duration * 1000.0) as i64)).size(10.5).monospace().color(dim()));
+                                                ui.label(
+                                                    RichText::new(ms_to_timestamp((self.duration * 1000.0) as i64))
+                                                        .size(11.0)
+                                                        .monospace()
+                                                        .color(dim()),
+                                                );
                                             });
                                             ui.add_space(6.0);
                                             // ---- controles del reproductor ----
                                             let has_audio = self.player.is_some();
                                             let total_w = ui.available_width();
                                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-                                            if total_w >= 520.0 {
-                                                let cluster_w = 196.0;
+                                            if total_w >= 620.0 {
+                                                let cluster_w = 252.0;
                                                 let side_w = ((total_w - cluster_w - 16.0) / 2.0).max(0.0);
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                                                     ui.allocate_ui_with_layout(egui::vec2(side_w, 46.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                        ui.set_width(side_w);
                                                         self.player_loop_button(ui, has_audio);
                                                     });
                                                     ui.allocate_ui_with_layout(egui::vec2(cluster_w, 46.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                                        ui.add_space((cluster_w - 176.0) / 2.0);
+                                                        ui.set_width(cluster_w);
+                                                        ui.add_space((cluster_w - 238.0) / 2.0);
                                                         self.player_cluster(ui, has_audio, pos);
                                                     });
-                                                    ui.allocate_ui_with_layout(egui::vec2(side_w, 46.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                        self.player_right_controls(ui, &ctx, has_audio);
+                                                    ui.allocate_ui_with_layout(egui::vec2(side_w, 46.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                        ui.set_width(side_w);
+                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                            self.player_right_controls(ui, &ctx, has_audio);
+                                                        });
                                                     });
                                                 });
                                             } else {
@@ -6151,30 +6854,58 @@ impl eframe::App for App {
                                                 });
                                                 ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
-                                                    ui.add_space(((total_w - 220.0) / 2.0).max(0.0));
+                                                    ui.add_space(((total_w - 238.0) / 2.0).max(0.0));
                                                     self.player_volume_speed(ui, has_audio);
                                                 });
-                                                ui.add_space(4.0);
+                                                ui.add_space(6.0);
                                                 ui.horizontal(|ui| {
-                                                    ui.add_space(((total_w - 176.0) / 2.0).max(0.0));
+                                                    ui.add_space(((total_w - 238.0) / 2.0).max(0.0));
                                                     self.player_cluster(ui, has_audio, pos);
                                                 });
                                             }
                                             ui.add_space(4.0);
-                                            // ---- AHORA + confianza ----
+                                            // ---- AHORA / subtítulo actual + confianza ----
+                                            let selected_text = self
+                                                .selected
+                                                .and_then(|i| {
+                                                    self.srt
+                                                        .as_ref()
+                                                        .and_then(|s| s.cues.get(i))
+                                                        .map(|c| c.text.clone())
+                                                });
+                                            let (now_label, now_text, now_active) = match &active_text {
+                                                Some(t) => ("AHORA", Some(t.clone()), true),
+                                                None => match selected_text {
+                                                    Some(t) => ("SELECCIONADO", Some(t), false),
+                                                    None => ("AHORA", None, false),
+                                                },
+                                            };
                                             ui.horizontal(|ui| {
-                                                ui.label(RichText::new("AHORA").size(9.0).color(dim()).strong());
-                                                match &active_text {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                ui.label(
+                                                    RichText::new(now_label)
+                                                        .size(9.0)
+                                                        .color(dim())
+                                                        .strong(),
+                                                );
+                                                match &now_text {
                                                     Some(txt) => {
+                                                        let col = if now_active { text() } else { muted() };
                                                         ui.add(
                                                             egui::Label::new(
-                                                                RichText::new(txt).font(bold(15.0)).color(text()),
+                                                                RichText::new(txt)
+                                                                    .font(bold(if now_active { 15.0 } else { 13.0 }))
+                                                                    .color(col),
                                                             )
                                                             .truncate(),
                                                         );
                                                     }
                                                     None => {
-                                                        ui.label(RichText::new("—").size(13.0).color(dim()));
+                                                        ui.label(
+                                                            RichText::new("Sin subtítulo en este punto")
+                                                                .size(11.5)
+                                                                .color(dim()),
+                                                        );
                                                     }
                                                 }
                                                 let active_conf = {
@@ -6195,17 +6926,17 @@ impl eframe::App for App {
                                         });
                                     },
                                 );
-                                ui.add_space(10.0);
+                                ui.add_space(col_gap);
 
                                 // ---- subtítulos (al costado del video) ----
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(col_w, row_h),
+                                    egui::vec2(col2_w, row_h),
                                     egui::Layout::top_down(egui::Align::Min),
                                     |ui| {
-                                        ui.set_width(col_w);
+                                        ui.set_width(col2_w);
                                         card_frame(transparent).show(ui, |ui| {
-                                            ui.set_min_width(col_w - 26.0);
-                                            ui.set_max_width(col_w - 26.0);
+                                            ui.set_min_width(col2_w - 26.0);
+                                            ui.set_max_width(col2_w - 26.0);
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new("Subtítulos")
@@ -6273,6 +7004,9 @@ impl eframe::App for App {
                                             ui.add_space(4.0);
                                             let list_h = (row_h - 104.0).max(80.0);
                                             let q = self.srt_search.trim().to_lowercase();
+                                            let scroll_target = self.list_scroll.take();
+                                            let mut list_seek: Option<f64> = None;
+                                            let mut list_click_cue: Option<usize> = None;
                                             let Some(srt) = self.srt.as_mut() else {
                                                 return;
                                             };
@@ -6424,52 +7158,45 @@ impl eframe::App for App {
                                                                     )
                                                                     .text_color(text()),
                                                                 );
-                                                                if is_selected {
-                                                                    ui.horizontal(|ui| {
-                                                                        for (idx_cmd, label) in [
-                                                                            (0u8, "Partir aquí"),
-                                                                            (1, "Fusionar ↓"),
-                                                                            (2, "↑ Subir"),
-                                                                            (3, "↓ Bajar"),
-                                                                        ] {
-                                                                            if ui
-                                                                                .add(
-                                                                                    egui::Button::new(
-                                                                                        RichText::new(label).size(10.5),
-                                                                                    )
-                                                                                    .fill(Color32::TRANSPARENT)
-                                                                                    .stroke(Stroke::new(1.0, border())),
-                                                                                )
-                                                                                .clicked()
-                                                                            {
-                                                                                cue_cmd = Some(idx_cmd);
-                                                                            }
-                                                                        }
-                                                                        if ui
-                                                                            .add(
-                                                                                egui::Button::new(
-                                                                                    RichText::new("Borrar")
-                                                                                        .size(10.5)
-                                                                                        .color(BAD),
-                                                                                )
-                                                                                .fill(Color32::from_rgba_unmultiplied(251, 113, 133, 20))
-                                                                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(251, 113, 133, 100))),
-                                                                            )
-                                                                            .clicked()
-                                                                        {
-                                                                            cue_cmd = Some(4);
-                                                                        }
-                                                                    });
-                                                                }
-                                                            });
+                                                        });
+                                                        if is_selected && scroll_target == Some(i) {
+                                                            ui.scroll_to_rect(
+                                                                frame_resp.response.rect,
+                                                                Some(egui::Align::Center),
+                                                            );
+                                                        }
                                                         let resp =
                                                             frame_resp.response.interact(Sense::click());
+                                                        if resp.hovered() {
+                                                            ui.ctx().set_cursor_icon(
+                                                                egui::CursorIcon::PointingHand,
+                                                            );
+                                                        }
+                                                        if resp.clicked() && *selected != Some(i) {
+                                                            *selected = Some(i);
+                                                            list_click_cue = Some(i);
+                                                        }
+                                                        if resp.double_clicked() {
+                                                            *selected = Some(i);
+                                                            list_click_cue = Some(i);
+                                                            list_seek = Some(
+                                                                cue.start_ms as f64 / 1000.0,
+                                                            );
+                                                        }
                                                         if resp.clicked() && *selected != Some(i) {
                                                             *selected = Some(i);
                                                         }
                                                         ui.add_space(5.0);
                                                     }
                                                 });
+                                            if let Some(i) = list_click_cue {
+                                                self.selected = Some(i);
+                                                self.refresh_loop();
+                                                self.reveal_cue_in_timeline(i);
+                                            }
+                                            if let Some(t) = list_seek {
+                                                self.seek(t);
+                                            }
                                         });
                                     },
                                 );
@@ -6480,20 +7207,7 @@ impl eframe::App for App {
                             // ---- línea de tiempo (abajo, ancho completo) ----
                             card_frame(transparent).show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    let badge = if self.stats.is_some() {
-                                        "ALINEADO"
-                                    } else {
-                                        "SRT CARGADO"
-                                    };
-                                    let (bfg, bbg) = if self.stats.is_some() {
-                                        (OK, Color32::from_rgba_unmultiplied(92, 242, 184, 28))
-                                    } else {
-                                        (
-                                            Color32::from_rgb(199, 210, 254),
-                                            Color32::from_rgba_unmultiplied(124, 108, 246, 44),
-                                        )
-                                    };
-                                    pill(ui, badge, bfg, bbg);
+                                    ui.spacing_mut().item_spacing.x = 10.0;
                                     ui.label(
                                         RichText::new(format!(
                                             "{} / {}",
@@ -6504,12 +7218,13 @@ impl eframe::App for App {
                                         .monospace()
                                         .color(text()),
                                     );
-                                    if ui.available_width() > 420.0 {
+                                    if ui.available_width() > 380.0 {
                                         ui.label(
                                             RichText::new(format!(
-                                                "vista {} – {}",
+                                                "vista {} – {} · {:.0} s visibles",
                                                 ms_to_timestamp((view.0 * 1000.0) as i64),
-                                                ms_to_timestamp((view.1 * 1000.0) as i64)
+                                                ms_to_timestamp((view.1 * 1000.0) as i64),
+                                                (view.1 - view.0).max(0.0)
                                             ))
                                             .size(10.0)
                                             .color(dim()),
@@ -6519,20 +7234,21 @@ impl eframe::App for App {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             ui.add_enabled_ui(self.audio.is_some(), |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
                                                 if ghost_button(ui, "Ajustar")
-                                                    .on_hover_text("Ver todo el audio")
+                                                    .on_hover_text("Ver todo el audio (sin zoom)")
                                                     .clicked()
                                                 {
                                                     self.zoom = 1.0;
+                                                    self.tl_start = 0.0;
                                                 }
                                                 if ghost_button(ui, "＋")
                                                     .on_hover_text(
-                                                        "Acercar la línea de tiempo",
+                                                        "Acercar (Ctrl + rueda sobre la línea)",
                                                     )
                                                     .clicked()
                                                 {
-                                                    self.zoom =
-                                                        (self.zoom * 1.5).clamp(1.0, 16.0);
+                                                    self.timeline_zoom_to(self.zoom * 1.35, None);
                                                 }
                                                 ui.label(
                                                     RichText::new(format!("{:.1}×", self.zoom))
@@ -6542,12 +7258,11 @@ impl eframe::App for App {
                                                 );
                                                 if ghost_button(ui, "−")
                                                     .on_hover_text(
-                                                        "Alejar la línea de tiempo",
+                                                        "Alejar (Ctrl + rueda sobre la línea)",
                                                     )
                                                     .clicked()
                                                 {
-                                                    self.zoom =
-                                                        (self.zoom / 1.5).clamp(1.0, 16.0);
+                                                    self.timeline_zoom_to(self.zoom / 1.35, None);
                                                 }
                                             });
                                         },
@@ -6557,7 +7272,7 @@ impl eframe::App for App {
                                 ui.add_space(4.0);
                                 if self.peaks.is_empty() {
                                     let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(ui.available_width(), 196.0),
+                                        egui::vec2(ui.available_width(), 214.0),
                                         Sense::hover(),
                                     );
                                     ui.painter().rect_filled(
@@ -6586,7 +7301,6 @@ impl eframe::App for App {
                                         &cue_views,
                                         &mut self.drag,
                                     );
-                                    let _ = hits.response;
                                     if hits.drag_started {
                                         if let Some(srt) = &self.srt {
                                             self.undo.push(srt.cues.clone());
@@ -6603,10 +7317,14 @@ impl eframe::App for App {
                                             self.warnings = w;
                                         }
                                         self.selected = Some(idx);
+                                        self.list_scroll = Some(idx);
                                     }
                                     if hits.drag_finished {
                                         self.save_project_now();
                                         self.status = "Tiempos actualizados".to_string();
+                                    }
+                                    if let Some(s) = hits.scroll_to {
+                                        self.timeline_scroll_to(s);
                                     }
                                     if let Some(t) = hits.seek_to {
                                         self.seek(t);
@@ -6614,22 +7332,50 @@ impl eframe::App for App {
                                     if let Some(i) = hits.select_cue {
                                         self.selected = Some(i);
                                         self.refresh_loop();
+                                        self.list_scroll = Some(i);
+                                    }
+                                    // rueda: desplazar · Ctrl+rueda / pinch: zoom alrededor del puntero
+                                    if hits.response.hovered() {
+                                        let (pointer, zoom_delta, ctrl, scroll) =
+                                            ui.ctx().input(|i| {
+                                                (
+                                                    i.pointer.hover_pos(),
+                                                    i.zoom_delta(),
+                                                    i.modifiers.ctrl,
+                                                    i.smooth_scroll_delta,
+                                                )
+                                            });
+                                        let (v0, v1) = self.wave_view();
+                                        let span = (v1 - v0).max(0.001);
+                                        let r = hits.response.rect;
+                                        let plot_w = (r.width() - 8.0).max(1.0);
+                                        let anchor = pointer.map(|p| {
+                                            let fx = ((p.x - (r.left() + 4.0)) / plot_w)
+                                                .clamp(0.0, 1.0);
+                                            v0 + fx as f64 * span
+                                        });
+                                        if (zoom_delta - 1.0).abs() > 0.001 {
+                                            self.timeline_zoom_to(self.zoom * zoom_delta, anchor);
+                                        } else if ctrl && scroll.y.abs() > 0.0 {
+                                            let factor = (1.0 + scroll.y * 0.003).clamp(0.5, 2.0);
+                                            self.timeline_zoom_to(self.zoom * factor, anchor);
+                                        } else {
+                                            let delta_px = if scroll.x.abs() > 0.5 {
+                                                scroll.x as f64
+                                            } else {
+                                                -(scroll.y as f64) * 3.0
+                                            };
+                                            if delta_px.abs() > 0.01 {
+                                                let dx = delta_px / plot_w as f64 * span;
+                                                self.timeline_scroll_to(self.tl_start + dx);
+                                            }
+                                        }
                                     }
                                 }
                             });
                         },
                     );
                 });
-                if let Some(cmd) = cue_cmd {
-                    match cmd {
-                        0 => self.split_at_playhead(),
-                        1 => self.merge_selected(),
-                        2 => self.move_selected(-1),
-                        3 => self.move_selected(1),
-                        4 => self.delete_selected(),
-                        _ => {}
-                    }
-                }
             });
 
         // ---------------- New project dialog ----------------
