@@ -45,17 +45,21 @@ powershell -ExecutionPolicy Bypass -File build\package_windows.ps1
 build\run_windows_package.bat
 ```
 Outputs:
-- `dist\Sincro-1.0.1-windows-x64-setup.exe` — double-click installer (installs to `%LOCALAPPDATA%\Programs\Sincro`)
-- `dist\Sincro-1.0.1-windows-x64-portable.zip` — portable folder (exe + icon + README)
+- `dist\Sincro-1.0.2-windows-x64-setup.exe` — double-click installer (installs to `%LOCALAPPDATA%\Programs\Sincro`)
+- `dist\Sincro-1.0.2-windows-x64-portable.zip` — portable folder (exe + icon + README)
 
 NSIS can be installed with `winget install NSIS.NSIS`. The installer script is `build/installer_windows.nsi` and uses `assets/icon.ico`.
 
-### Automated builds (GitHub Actions)
-`.github/workflows/build.yml` builds and tests on real Linux and Windows runners and uploads both artifacts (`Sincro-linux-x64`, `Sincro-windows-x64`). Push the repo to GitHub (or run the workflow manually with "Run workflow") to get a Windows installer built on Windows without needing a Windows PC locally.
+### Automated builds and downloads (GitHub Actions)
+`.github/workflows/build.yml` builds and tests on real Linux and Windows runners and uploads both artifacts (`Sincro-linux-x64`, `Sincro-windows-x64`). When a `v*` tag is pushed, the `release` job publishes a GitHub Release with the Linux tarball, the Windows installer, the portable zip and `SHA256SUMS.txt`.
+
+The source repository is private; the installers are also mirrored to the public downloads repository `famv16/sincro-releases` (via the `RELEASE_TOKEN` secret):
+
+- Downloads: <https://github.com/famv16/sincro-releases/releases/latest>
 
 ### How to test on Windows
 1. Easiest: run the **Build installers** workflow on GitHub and download the `Sincro-windows-x64` artifact (installer + portable zip).
-2. On a Windows 10/11 machine (or VM): double-click `Sincro-1.0.1-windows-x64-setup.exe` → Next/Install → run Sincro from Start Menu. Load an SRT + audio from "Nuevo proyecto", press "Generar SRT con Whisper" or "Alinear con Groq/Whisper", and check notifications/progress.
+2. On a Windows 10/11 machine (or VM): double-click `Sincro-1.0.2-windows-x64-setup.exe` → Next/Install → run Sincro from Start Menu. Load an SRT + audio from "Nuevo proyecto", press "Generar SRT con Whisper" or "Alinear con Groq/Whisper", and check notifications/progress.
 3. Models are not bundled: the first transcription/alignment downloads only the selected model (with progress + cancel), so the installer stays small (~15 MB). Demucs is installed inside the app data folder on demand (no Python needed on the system).
 
 ## Models and data
