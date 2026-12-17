@@ -1343,8 +1343,6 @@ fn zoom_slider(ui: &mut egui::Ui, zoom: &mut f32) -> Option<f32> {
     changed
 }
 
-const VIDEO_PREVIEW_FPS: f64 = 4.0;
-
 fn loop_button(ui: &mut egui::Ui, on: bool, enabled: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(30.0, 28.0),
@@ -2170,6 +2168,27 @@ enum DemucsMsg {
     Done(Result<(), String>),
 }
 
+enum VideoMsg {
+    Frames(Vec<PathBuf>, bool),
+    Error(String),
+}
+
+fn video_preview_params(quality: &str) -> (u32, f64) {
+    match quality {
+        "rapida" => (480, 2.0),
+        "alta" => (854, 6.0),
+        _ => (640, 4.0),
+    }
+}
+
+fn video_preview_label(quality: &str) -> &'static str {
+    match quality {
+        "rapida" => "Rápida · 480 px · 2 fps",
+        "alta" => "Alta · 854 px · 6 fps",
+        _ => "Equilibrada · 640 px · 4 fps",
+    }
+}
+
 struct Download {
     name: String,
     rx: Receiver<DlMsg>,
@@ -2314,8 +2333,11 @@ struct App {
     video: Option<PathBuf>,
     video_frames: Vec<(f64, PathBuf)>,
     video_texture: Option<(usize, egui::TextureHandle)>,
-    video_rx: Option<Receiver<Result<Vec<PathBuf>, String>>>,
+    video_rx: Option<Receiver<VideoMsg>>,
     video_error: Option<String>,
+    video_extracting: bool,
+    video_preview_fps: f64,
+    preview_quality_applied: String,
     drag: Option<DragOp>,
     test_rx: Option<Receiver<Result<String, String>>>,
     proj_search: String,
@@ -2332,6 +2354,7 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         let settings = load_settings();
+        let settings_copy = settings.clone();
         let demucs_cmd = sincro::system::demucs_command();
         let has_demucs = !demucs_cmd.is_empty();
         Self {
@@ -2399,6 +2422,9 @@ impl Default for App {
             video_texture: None,
             video_rx: None,
             video_error: None,
+            video_extracting: false,
+            video_preview_fps: 4.0,
+            preview_quality_applied: settings_copy.video_preview.clone(),
             drag: None,
             test_rx: None,
             proj_search: String::new(),
@@ -2736,6 +2762,46 @@ impl App {
             ui,
             "Repetir el subtítulo seleccionado",
             &mut self.loop_enabled,
+        );
+        ui.add_space(12.0);
+        settings_divider(ui);
+        ui.add_space(10.0);
+        section_label(ui, "VISTA PREVIA DE VIDEO");
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Los editores usan una copia liviana (proxy) para que la vista previa sea fluida; tu video original no se toca. Más liviana = menos CPU y arranque más rápido.",
+            )
+            .size(10.5)
+            .color(dim()),
+        );
+        ui.add_space(8.0);
+        field_label(ui, "CALIDAD DE LA VISTA PREVIA");
+        egui::ComboBox::from_id_salt("video-preview-quality")
+            .selected_text(
+                RichText::new(video_preview_label(&self.settings.video_preview))
+                    .size(12.5)
+                    .color(text()),
+            )
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for id in ["rapida", "equilibrada", "alta"] {
+                    if ui
+                        .selectable_label(
+                            self.settings.video_preview == id,
+                            video_preview_label(id),
+                        )
+                        .clicked()
+                    {
+                        self.settings.video_preview = id.to_string();
+                    }
+                }
+            });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Se aplica al instante al video abierto (vuelve a generar la vista previa).")
+                .size(10.5)
+                .color(dim()),
         );
     }
 
@@ -4407,6 +4473,9 @@ impl App {
         {
             let _ = std::fs::remove_dir_all(dir);
         }
+        let (preview_w, preview_fps) = video_preview_params(&self.settings.video_preview);
+        self.video_preview_fps = preview_fps;
+        self.video_extracting = true;
         self.video_texture = None;
         self.video_frames.clear();
         self.video_error = None;
@@ -4417,7 +4486,7 @@ impl App {
         let dir =
             std::env::temp_dir().join(format!("sincro-frames-{}-{stamp}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let (tx, rx) = channel();
+        let (tx, rx) = channel::<VideoMsg>();
         self.video_rx = Some(rx);
         self.status = "Extrayendo cuadros del video con ffmpeg…".to_string();
         std::thread::spawn(move || {
@@ -4473,7 +4542,7 @@ impl App {
                     cmd.args([
                         "-vf",
                         &format!(
-                            "fps={VIDEO_PREVIEW_FPS},scale_vaapi=w=640:h=-2,hwdownload,format=nv12"
+                            "fps={preview_fps},scale_vaapi=w={preview_w}:h=-2,hwdownload,format=nv12"
                         ),
                         "-q:v",
                         "5",
@@ -4483,7 +4552,7 @@ impl App {
                     cmd.args([
                         "-vf",
                         &format!(
-                            "fps={VIDEO_PREVIEW_FPS},scale=640:-2:flags=fast_bilinear"
+                            "fps={preview_fps},scale={preview_w}:-2:flags=fast_bilinear"
                         ),
                         "-q:v",
                         "5",
@@ -4512,7 +4581,7 @@ impl App {
                                 last_err = "no se generaron cuadros del video".to_string();
                                 break;
                             }
-                            let _ = tx.send(Ok(files));
+                            let _ = tx.send(VideoMsg::Frames(files, true));
                             return;
                         }
                         Ok(None) => {
@@ -4521,7 +4590,7 @@ impl App {
                                 || (last_sent == 0 && !files.is_empty())
                             {
                                 last_sent = files.len();
-                                if tx.send(Ok(files)).is_err() {
+                                if tx.send(VideoMsg::Frames(files, false)).is_err() {
                                     let _ = child.kill();
                                     return;
                                 }
@@ -4540,7 +4609,7 @@ impl App {
                     continue;
                 }
             }
-            let _ = tx.send(Err(last_err));
+            let _ = tx.send(VideoMsg::Error(last_err));
         });
     }
 
@@ -5511,30 +5580,37 @@ impl App {
         }
         if let Some(rx) = self.video_rx.take() {
             match rx.try_recv() {
-                Ok(result) => match result {
-                    Ok(files) => {
-                        self.video_error = None;
-                        self.video_frames = files
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, p)| (i as f64 / VIDEO_PREVIEW_FPS, p))
-                            .collect();
-                        self.status = format!(
-                            "Vista previa del video: {} cuadros",
+                Ok(VideoMsg::Frames(files, done)) => {
+                    self.video_error = None;
+                    let fps = self.video_preview_fps.max(0.1);
+                    self.video_frames = files
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, p)| (i as f64 / fps, p))
+                        .collect();
+                    self.video_extracting = !done;
+                    self.status = if done {
+                        format!("Video listo: {} cuadros", self.video_frames.len())
+                    } else {
+                        format!(
+                            "Preparando vista previa del video… {} cuadros",
                             self.video_frames.len()
-                        );
-                        ctx.request_repaint();
-                    }
-                    Err(err) => {
-                        self.video_error = Some(err.clone());
-                        self.status = format!("Vista previa de video: {err}");
-                    }
-                },
+                        )
+                    };
+                    ctx.request_repaint();
+                }
+                Ok(VideoMsg::Error(err)) => {
+                    self.video_error = Some(err.clone());
+                    self.video_extracting = false;
+                    self.status = format!("Vista previa de video: {err}");
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     self.video_rx = Some(rx);
                     ctx.request_repaint_after(Duration::from_millis(120));
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.video_extracting = false;
+                }
             }
         }
         if let Some(rx) = self.gemini_rx.take() {
@@ -5794,10 +5870,17 @@ impl eframe::App for App {
         self.poll_downloads(&ctx);
         self.poll_worker(&ctx);
 
+        if self.settings.video_preview != self.preview_quality_applied {
+            self.preview_quality_applied = self.settings.video_preview.clone();
+            if let Some(v) = self.video.clone() {
+                self.start_video_frames(v);
+            }
+        }
+
         // Load the video frame for the current playhead position.
         if !self.video_frames.is_empty() {
             let pos = self.playhead();
-            let idx = ((pos * VIDEO_PREVIEW_FPS).floor() as usize)
+            let idx = ((pos * self.video_preview_fps.max(0.1)).floor() as usize)
                 .min(self.video_frames.len() - 1);
             if self.video_texture.as_ref().map(|(i, _)| *i) != Some(idx) {
                 let path = &self.video_frames[idx].1;
@@ -6990,10 +7073,48 @@ impl eframe::App for App {
                                                 );
                                             }
 
+                                            if self.video.is_some()
+                                                && !self.video_extracting
+                                                && !self.video_frames.is_empty()
+                                                && self.video_preview_fps > 0.0
+                                            {
+                                                let vlen = self.video_frames.len() as f64
+                                                    / self.video_preview_fps.max(0.1);
+                                                if pos > vlen {
+                                                    painter.rect_filled(
+                                                        rect,
+                                                        CornerRadius::same(12),
+                                                        Color32::from_rgba_unmultiplied(8, 10, 18, 205),
+                                                    );
+                                                    let label = format!(
+                                                        "Fin del video · dura {} · sigue el audio",
+                                                        ms_to_timestamp((vlen * 1000.0) as i64)
+                                                    );
+                                                    painter.text(
+                                                        rect.center(),
+                                                        Align2::CENTER_CENTER,
+                                                        label,
+                                                        FontId::proportional(12.5),
+                                                        text(),
+                                                    );
+                                                }
+                                            }
                                             if has_media {
                                                 let label = if let Some(v) = &self.video {
+                                                    let vlen = self.video_frames.len() as f64
+                                                        / self.video_preview_fps.max(0.1);
+                                                    let extra = if !self.video_extracting
+                                                        && !self.video_frames.is_empty()
+                                                    {
+                                                        format!(
+                                                            " · {}",
+                                                            ms_to_timestamp((vlen * 1000.0) as i64)
+                                                        )
+                                                    } else {
+                                                        String::new()
+                                                    };
                                                     format!(
-                                                        "VIDEO · {}",
+                                                        "VIDEO · {}{extra}",
                                                         v.file_name()
                                                             .and_then(|n| n.to_str())
                                                             .unwrap_or("")
@@ -8955,6 +9076,14 @@ mod tests {
             download_notice_detail("Transcribiendo con Whisper…"),
             "Transcribiendo con Whisper…"
         );
+    }
+
+    #[test]
+    fn video_preview_quality_maps_to_width_and_fps() {
+        assert_eq!(video_preview_params("rapida"), (480, 2.0));
+        assert_eq!(video_preview_params("equilibrada"), (640, 4.0));
+        assert_eq!(video_preview_params("alta"), (854, 6.0));
+        assert_eq!(video_preview_params("otra"), (640, 4.0));
     }
 
     #[test]

@@ -35,6 +35,8 @@ pub struct Settings {
     pub glow_borders: bool,
     #[serde(default = "default_blur")]
     pub blur: f32,
+    #[serde(default = "default_video_preview")]
+    pub video_preview: String,
     #[serde(default = "default_whisper_model")]
     pub whisper_model: String,
     #[serde(default)]
@@ -73,6 +75,10 @@ fn default_blur() -> f32 {
     18.0
 }
 
+fn default_video_preview() -> String {
+    "equilibrada".to_string()
+}
+
 fn default_whisper_model() -> String {
     "base".to_string()
 }
@@ -102,6 +108,7 @@ impl Default for Settings {
             radius: default_radius(),
             glow_borders: true,
             blur: default_blur(),
+            video_preview: default_video_preview(),
             whisper_model: default_whisper_model(),
             groq_api_key: String::new(),
             groq_model: default_groq_model(),
