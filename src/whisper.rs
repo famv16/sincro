@@ -11,6 +11,13 @@ use crate::domain::models::AlignedWord;
 /// Default model ("base", multilingual, ~148 MB).
 pub const DEFAULT_MODEL: &str = "base";
 
+/// Cloud models offered for Groq transcription (id, description).
+pub const GROQ_MODELS: &[(&str, &str)] = &[
+    ("whisper-large-v3-turbo", "rápido y preciso (recomendado)"),
+    ("whisper-large-v3", "más preciso, algo más lento"),
+    ("distil-whisper-large-v3-en", "solo inglés, muy rápido"),
+];
+
 /// Local models offered in the UI with their approximate download size.
 pub const MODEL_OPTIONS: &[(&str, &str)] = &[
     ("tiny", "~75 MB · el más rápido"),

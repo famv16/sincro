@@ -527,7 +527,8 @@ fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         egui::Button::new(RichText::new(label).size(12.5).color(text()))
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::new(1.0, border()))
-            .corner_radius(CornerRadius::same(15)),
+            .corner_radius(CornerRadius::same(15))
+            .min_size(egui::vec2(0.0, 28.0)),
     )
 }
 
@@ -640,6 +641,74 @@ fn draw_logo(ui: &mut egui::Ui, size: f32) {
             Color32::from_rgb(238, 242, 255),
         );
     }
+}
+
+fn paint_bell(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let r = size * 0.5;
+    let pt = |x: f32, y: f32| egui::pos2(center.x + x * r, center.y + y * r);
+    let pts = vec![
+        pt(-0.80, 0.58),
+        pt(-0.56, 0.46),
+        pt(-0.52, 0.12),
+        pt(-0.46, -0.26),
+        pt(-0.30, -0.60),
+        pt(0.0, -0.74),
+        pt(0.30, -0.60),
+        pt(0.46, -0.26),
+        pt(0.52, 0.12),
+        pt(0.56, 0.46),
+        pt(0.80, 0.58),
+    ];
+    painter.add(egui::Shape::closed_line(
+        pts,
+        Stroke::new((size * 0.115).max(1.2), color),
+    ));
+    painter.circle_filled(
+        center + egui::vec2(0.0, size * 0.46),
+        (size * 0.10).max(1.2),
+        color,
+    );
+}
+
+fn bell_button(ui: &mut egui::Ui, notices: &[Notice], open: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 26.0), Sense::click());
+    let hovered = resp.hovered();
+    let bg = if open {
+        Color32::from_rgba_unmultiplied(124, 108, 246, 70)
+    } else if hovered {
+        Color32::from_rgb(40, 46, 68)
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+    let color = if open || hovered {
+        text()
+    } else if notices.is_empty() {
+        dim()
+    } else {
+        text()
+    };
+    let center = egui::pos2(rect.center().x, rect.center().y + 0.6);
+    paint_bell(ui.painter(), center, 15.0, color);
+    let active = notices.iter().filter(|n| n.active).count();
+    if active > 0 {
+        let badge = egui::pos2(rect.right() - 6.5, rect.top() + 5.5);
+        ui.painter().circle_filled(badge, 6.0, accent());
+        let label = if active > 9 {
+            "9+".to_string()
+        } else {
+            active.to_string()
+        };
+        ui.painter()
+            .text(badge, Align2::CENTER_CENTER, label, bold(8.5), Color32::WHITE);
+    } else if !notices.is_empty() {
+        ui.painter().circle_filled(
+            egui::pos2(rect.right() - 7.0, rect.top() + 6.5),
+            3.0,
+            WARN,
+        );
+    }
+    resp
 }
 
 fn window_button(ui: &mut egui::Ui, glyph: &str, close: bool) -> bool {
@@ -819,8 +888,8 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 
 fn switch_row(ui: &mut egui::Ui, label: &str, on: &mut bool) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
         toggle_switch(ui, on);
-        ui.add_space(6.0);
         ui.label(RichText::new(label).size(12.0).color(muted()));
     });
 }
@@ -837,7 +906,7 @@ fn field_label(ui: &mut egui::Ui, text: &str) {
             .color(dim())
             .strong(),
     );
-    ui.add_space(3.0);
+    ui.add_space(5.0);
 }
 
 fn shortcut_row(ui: &mut egui::Ui, key: &str, val: &str) {
@@ -1447,6 +1516,7 @@ struct App {
     notices: Vec<Notice>,
     notice_seq: u64,
     notices_open: bool,
+    bell_rect: Option<egui::Rect>,
     downloads: Vec<Download>,
     model_notice: Option<u64>,
     clipboard_cue: Option<SrtCue>,
@@ -1523,6 +1593,7 @@ impl Default for App {
             notices: Vec::new(),
             notice_seq: 1,
             notices_open: false,
+            bell_rect: None,
             downloads: Vec::new(),
             model_notice: None,
             clipboard_cue: None,
@@ -1730,13 +1801,13 @@ impl App {
         let total = ui.available_width();
         if total < 560.0 {
             ui.label(RichText::new(title).font(bold(14.0)).color(text()));
-            ui.add_space(2.0);
+            ui.add_space(4.0);
             ui.label(RichText::new(desc).size(11.0).color(dim()));
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             body(self, ui);
             return;
         }
-        let gap = 18.0;
+        let gap = 22.0;
         let left_w = 210.0f32.min((total - gap) * 0.38);
         let right_w = (total - left_w - gap).max(140.0);
         ui.horizontal_top(|ui| {
@@ -1747,7 +1818,7 @@ impl App {
                 |ui| {
                     ui.set_width(left_w);
                     ui.label(RichText::new(title).font(bold(14.0)).color(text()));
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
                     ui.label(RichText::new(desc).size(11.0).color(dim()));
                 },
             );
@@ -1775,6 +1846,7 @@ impl App {
         if avail >= 420.0 {
             let w = ((avail - 30.0) / 4.0).clamp(88.0, 180.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
                 for (id, name, bg1, bg2, dotc) in themes {
                     let active = self.settings.theme == id;
                     if theme_card(ui, name, bg1, bg2, dotc, active, w, transparent) {
@@ -1786,6 +1858,7 @@ impl App {
             let w = ((avail - 10.0) / 2.0).max(88.0);
             for pair in themes.chunks(2) {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
                     for (id, name, bg1, bg2, dotc) in pair {
                         let active = self.settings.theme == *id;
                         if theme_card(ui, name, *bg1, *bg2, *dotc, active, w, transparent) {
@@ -1799,10 +1872,11 @@ impl App {
         if let Some(id) = chosen {
             self.settings.theme = id.to_string();
         }
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(RichText::new("Color de acento").size(12.0).color(muted()));
-            ui.add_space(8.0);
+            ui.add_space(4.0);
             for (id, c) in [
                 ("violet", Color32::from_rgb(139, 124, 246)),
                 ("mint", Color32::from_rgb(92, 242, 184)),
@@ -1821,9 +1895,9 @@ impl App {
                 }
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         switch_row(ui, "Ventana translúcida", &mut self.settings.transparent_window);
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         let mut transparency = 1.0 - self.settings.glass_opacity;
         glass_slider_row(
             ui,
@@ -1833,7 +1907,7 @@ impl App {
             |v| format!("{:.0} %", v * 100.0),
         );
         self.settings.glass_opacity = (1.0 - transparency).clamp(0.35, 1.0);
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         glass_slider_row(
             ui,
             "Redondeo",
@@ -1841,7 +1915,7 @@ impl App {
             8.0..=22.0,
             |v| format!("{:.0} px", v),
         );
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         switch_row(ui, "Bordes luminosos", &mut self.settings.glow_borders);
     }
 
@@ -1856,7 +1930,7 @@ impl App {
                 p.set_speed(self.speed);
             }
         }
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         let before = self.volume;
         glass_slider_row(ui, "Volumen", &mut self.volume, 0.0..=1.0, |v| {
             format!("{v:.2}")
@@ -1867,7 +1941,7 @@ impl App {
             }
             self.apply_volume();
         }
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         switch_row(
             ui,
             "Repetir el subtítulo seleccionado",
@@ -1876,13 +1950,8 @@ impl App {
     }
 
     fn settings_section_whisper(&mut self, ui: &mut egui::Ui, transparent: bool) {
-        ui.label(
-            RichText::new("MODELOS LOCALES (GRATIS, SIN INTERNET)")
-                .size(9.5)
-                .color(dim())
-                .strong(),
-        );
-        ui.add_space(4.0);
+        section_label(ui, "MODELOS LOCALES (GRATIS, SIN INTERNET)");
+        ui.add_space(8.0);
         let env_model = std::env::var("SINCRO_MODEL")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -1899,7 +1968,7 @@ impl App {
             .size(11.0)
             .color(muted()),
         );
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         let mut choose: Option<String> = None;
         let mut download: Option<String> = None;
         for (id, desc) in MODEL_OPTIONS {
@@ -1914,11 +1983,13 @@ impl App {
                 })
                 .stroke(Stroke::new(1.0, if active { accent() } else { border() }))
                 .corner_radius(CornerRadius::same(12))
-                .inner_margin(egui::Margin::symmetric(12, 8))
+                .inner_margin(egui::Margin::symmetric(14, 11))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.label(RichText::new(*id).font(bold(12.5)).color(text()));
                                 let rating =
                                     sincro::system::model_rating(id, threads, ram_gb);
@@ -1938,8 +2009,17 @@ impl App {
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
                                 match installed {
                                     Some(bytes) if !downloading => {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "✓ {:.0} MB",
+                                                bytes as f32 / 1_048_576.0
+                                            ))
+                                            .size(10.5)
+                                            .color(OK),
+                                        );
                                         if active {
                                             ui.label(
                                                 RichText::new("● en uso").size(10.5).color(OK),
@@ -1949,22 +2029,24 @@ impl App {
                                                 egui::Button::new(
                                                     RichText::new("Usar").size(11.0),
                                                 )
-                                                .corner_radius(CornerRadius::same(9)),
+                                                .corner_radius(CornerRadius::same(9))
+                                                .min_size(egui::vec2(74.0, 26.0)),
                                             )
                                             .clicked()
                                         {
                                             choose = Some((*id).to_string());
                                         }
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "✓ {:.0} MB",
-                                                bytes as f32 / 1_048_576.0
-                                            ))
-                                            .size(10.5)
-                                            .color(OK),
-                                        );
                                     }
                                     Some(_) => {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("descargando…")
+                                                .size(10.5)
+                                                .color(muted()),
+                                        );
+                                    }
+                                    None if downloading => {
+                                        ui.spinner();
                                         ui.label(
                                             RichText::new("descargando…")
                                                 .size(10.5)
@@ -1972,37 +2054,30 @@ impl App {
                                         );
                                     }
                                     None => {
-                                        if downloading {
+                                        if active {
                                             ui.label(
-                                                RichText::new("descargando…")
+                                                RichText::new("● elegido · sin descargar")
                                                     .size(10.5)
-                                                    .color(muted()),
+                                                    .color(accent()),
                                             );
                                         } else {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("Descargar").size(11.0),
-                                                    )
-                                                    .corner_radius(CornerRadius::same(9)),
-                                                )
-                                                .clicked()
-                                            {
-                                                download = Some((*id).to_string());
-                                            }
                                             ui.label(
                                                 RichText::new("no instalado")
                                                     .size(10.5)
                                                     .color(dim()),
                                             );
-                                            if active {
-                                                ui.add_space(4.0);
-                                                ui.label(
-                                                    RichText::new("● elegido")
-                                                        .size(10.5)
-                                                        .color(accent()),
-                                                );
-                                            }
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Descargar").size(11.0),
+                                                )
+                                                .corner_radius(CornerRadius::same(9))
+                                                .min_size(egui::vec2(86.0, 26.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            download = Some((*id).to_string());
                                         }
                                     }
                                 }
@@ -2010,7 +2085,7 @@ impl App {
                         );
                     });
                 });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
         }
         if let Some(m) = choose {
             self.settings.whisper_model = m;
@@ -2018,6 +2093,7 @@ impl App {
         if let Some(m) = download {
             self.start_download(&m);
         }
+        ui.add_space(2.0);
         if let Some(env) = env_model {
             ui.label(
                 RichText::new(format!(
@@ -2035,19 +2111,15 @@ impl App {
                 .color(dim()),
             );
         }
+        ui.add_space(14.0);
+        settings_divider(ui);
         ui.add_space(12.0);
-        ui.label(
-            RichText::new("SEPARAR VOZ ANTES DE TRANSCRIBIR (DEMUCS)")
-                .size(9.5)
-                .color(dim())
-                .strong(),
-        );
-        ui.add_space(4.0);
+        section_label(ui, "SEPARAR VOZ ANTES DE TRANSCRIBIR (DEMUCS)");
+        ui.add_space(8.0);
         if self.has_demucs {
-            let mut enabled_click = false;
             ui.horizontal(|ui| {
-                enabled_click = toggle_switch(ui, &mut self.separate_vocals).clicked();
-                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.x = 10.0;
+                toggle_switch(ui, &mut self.separate_vocals);
                 ui.label(
                     RichText::new("Separar voz antes de transcribir (Demucs)")
                         .size(12.0)
@@ -2055,7 +2127,7 @@ impl App {
                 );
                 ui.label(RichText::new("✓ instalado").size(10.5).color(OK));
             });
-            let _ = enabled_click;
+            ui.add_space(4.0);
             ui.label(
                 RichText::new("Mejora la transcripción de canciones: separa la voz de la música antes de Whisper.")
                     .size(10.5)
@@ -2063,6 +2135,7 @@ impl App {
             );
         } else if self.demucs_rx.is_some() {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
                 ui.spinner();
                 ui.label(
                     RichText::new("Instalando Demucs con pip… (puede tardar varios minutos)")
@@ -2070,6 +2143,7 @@ impl App {
                         .color(muted()),
                 );
             });
+            ui.add_space(4.0);
             ui.label(
                 RichText::new("Mirá el progreso en las notificaciones (icono arriba a la derecha).")
                     .size(10.5)
@@ -2077,10 +2151,12 @@ impl App {
             );
         } else {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
                 if ui
                     .add(
                         egui::Button::new(RichText::new("⬇ Instalar Demucs").size(11.5))
-                            .corner_radius(CornerRadius::same(9)),
+                            .corner_radius(CornerRadius::same(9))
+                            .min_size(egui::vec2(0.0, 28.0)),
                     )
                     .on_hover_text(
                         "Instala Demucs con pip en tu usuario (Linux y Windows). Necesita Python 3 y ~2 GB de descarga.",
@@ -2091,6 +2167,7 @@ impl App {
                 }
                 ui.label(RichText::new("no instalado").size(10.5).color(dim()));
             });
+            ui.add_space(4.0);
             ui.label(
                 RichText::new("Usa tu Python 3 (pip install --user demucs). Necesita internet y ~2 GB (PyTorch). Todo corre local.")
                     .size(10.5)
@@ -2099,31 +2176,35 @@ impl App {
         }
         ui.add_space(14.0);
         settings_divider(ui);
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new("NUBE — GROQ (GRATIS, OPCIONAL)")
-                .size(9.5)
-                .color(dim())
-                .strong(),
-        );
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Sacá tu API key gratis en").size(11.0).color(muted()));
+        ui.add_space(12.0);
+        section_label(ui, "NUBE — GROQ (GRATIS, OPCIONAL)");
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            ui.label(
+                RichText::new("Sacá tu API key gratis en")
+                    .size(11.0)
+                    .color(muted()),
+            );
             ui.hyperlink_to(
                 RichText::new("console.groq.com/keys").size(11.0).color(accent()),
                 "https://console.groq.com/keys",
             );
             if ui
                 .add(
-                    egui::Button::new(RichText::new("Copiar link").size(10.5).color(dim()))
-                        .frame(false),
+                    egui::Button::new(RichText::new("⧉ Copiar link").size(10.5).color(muted()))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, border()))
+                        .corner_radius(CornerRadius::same(9))
+                        .min_size(egui::vec2(0.0, 22.0)),
                 )
                 .clicked()
             {
                 ui.ctx().copy_text("https://console.groq.com/keys".to_string());
+                self.status = "Link de Groq copiado".to_string();
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(12.0);
         field_label(ui, "API KEY DE GROQ");
         ui.add(
             egui::TextEdit::singleline(&mut self.settings.groq_api_key)
@@ -2131,13 +2212,40 @@ impl App {
                 .desired_width(f32::INFINITY)
                 .hint_text("gsk_…"),
         );
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         field_label(ui, "MODELO");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.settings.groq_model)
-                .desired_width(f32::INFINITY)
-                .hint_text("whisper-large-v3-turbo"),
-        );
+        let known_groq = sincro::whisper::GROQ_MODELS
+            .iter()
+            .any(|(id, _)| *id == self.settings.groq_model);
+        egui::ComboBox::from_id_salt("groq-model")
+            .selected_text(
+                RichText::new(self.settings.groq_model.clone())
+                    .size(12.5)
+                    .color(text()),
+            )
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for (id, desc) in sincro::whisper::GROQ_MODELS {
+                    let selected = self.settings.groq_model == *id;
+                    if ui
+                        .selectable_label(selected, format!("{id}  ·  {desc}"))
+                        .clicked()
+                    {
+                        self.settings.groq_model = (*id).to_string();
+                    }
+                }
+            });
+        if !known_groq {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "El modelo guardado no está en la lista; elegí uno de los disponibles.",
+                )
+                .size(10.5)
+                .color(WARN),
+            );
+        }
+        ui.add_space(6.0);
         ui.label(
             RichText::new(
                 "Whisper large en la nube: más preciso y sin CPU ni descarga. Límites gratis: ~2 h de audio por hora y ~8 h por día.",
@@ -2148,6 +2256,9 @@ impl App {
     }
 
     fn settings_section_gemini(&mut self, ui: &mut egui::Ui, transparent: bool) {
+        let _ = transparent;
+        section_label(ui, "1 · GEMINI (PRINCIPAL)");
+        ui.add_space(8.0);
         field_label(ui, "API KEY");
         ui.add(
             egui::TextEdit::singleline(&mut self.settings.gemini_api_key)
@@ -2155,11 +2266,35 @@ impl App {
                 .desired_width(f32::INFINITY)
                 .hint_text("AIza…"),
         );
-        ui.add_space(8.0);
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                RichText::new("La sacás gratis en")
+                    .size(10.5)
+                    .color(dim()),
+            );
+            ui.hyperlink_to(
+                RichText::new("aistudio.google.com/apikey").size(10.5).color(accent()),
+                "https://aistudio.google.com/apikey",
+            );
+            ui.label(
+                RichText::new("o la pegás acá si ya la tenés.")
+                    .size(10.5)
+                    .color(dim()),
+            );
+        });
+        ui.add_space(10.0);
         field_label(ui, "MODELO");
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
             egui::ComboBox::from_id_salt("gemini-model-2")
-                .selected_text(self.settings.gemini_model.clone())
+                .selected_text(
+                    RichText::new(self.settings.gemini_model.clone())
+                        .size(12.5)
+                        .color(text()),
+                )
+                .width((ui.available_width() - 110.0).max(140.0))
                 .show_ui(ui, |ui| {
                     for m in sincro::gemini::MODEL_CHAIN {
                         if ui
@@ -2184,43 +2319,117 @@ impl App {
                 });
             }
         });
-        ui.add_space(10.0);
-        field_label(
-            ui,
-            "RESPALDO GRATIS (OPENROUTER / GROQ / OLLAMA LOCAL — OPCIONAL)",
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Si el modelo elegido falla o está saturado, se prueba con los demás de la lista.")
+                .size(10.5)
+                .color(dim()),
         );
+        ui.add_space(14.0);
+        settings_divider(ui);
+        ui.add_space(12.0);
+        section_label(ui, "2 · RESPALDO GRATIS (OPCIONAL)");
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Se usa solo si Gemini falla o está saturado (API compatible con OpenAI).")
+                .size(11.0)
+                .color(muted()),
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            for (label, url, model) in [
+                (
+                    "OpenRouter",
+                    "https://openrouter.ai/api/v1",
+                    "deepseek/deepseek-chat-v3-0324:free",
+                ),
+                (
+                    "Groq",
+                    "https://api.groq.com/openai/v1",
+                    "llama-3.3-70b-versatile",
+                ),
+                ("Ollama local", "http://localhost:11434/v1", "gemma3:4b"),
+            ] {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(label).size(11.0).color(muted()))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0, border()))
+                            .corner_radius(CornerRadius::same(12))
+                            .min_size(egui::vec2(0.0, 24.0)),
+                    )
+                    .on_hover_text(format!("Rellena URL y modelo de {label} (se pueden editar)"))
+                    .clicked()
+                {
+                    self.settings.extra_api_url = url.to_string();
+                    self.settings.extra_model = model.to_string();
+                }
+            }
+        });
+        ui.add_space(10.0);
+        field_label(ui, "URL BASE");
         ui.add(
             egui::TextEdit::singleline(&mut self.settings.extra_api_url)
                 .desired_width(f32::INFINITY)
-                .hint_text("URL base: https://openrouter.ai/api/v1  ·  http://localhost:11434/v1"),
+                .hint_text("https://openrouter.ai/api/v1"),
         );
-        ui.add_space(4.0);
+        ui.add_space(10.0);
+        field_label(ui, "MODELO DE RESPALDO");
         ui.add(
             egui::TextEdit::singleline(&mut self.settings.extra_model)
                 .desired_width(f32::INFINITY)
-                .hint_text("Modelo: gemma3:4b (Ollama) · deepseek/deepseek-chat-v3-0324:free"),
+                .hint_text("gemma3:4b (Ollama) · deepseek/deepseek-chat-v3-0324:free"),
         );
-        ui.add_space(4.0);
+        ui.add_space(10.0);
+        field_label(ui, "API KEY DEL RESPALDO");
         ui.add(
             egui::TextEdit::singleline(&mut self.settings.extra_api_key)
                 .password(true)
                 .desired_width(f32::INFINITY)
-                .hint_text("API key (vacío para Ollama local)"),
+                .hint_text("Vacío para Ollama local"),
         );
+        ui.add_space(4.0);
         ui.label(
-            RichText::new("Se usa solo si Gemini falla o está saturado (API compatible con OpenAI).")
+            RichText::new("Dejá la URL y el modelo vacíos si no querés usar respaldo.")
                 .size(10.5)
                 .color(dim()),
         );
+        ui.add_space(14.0);
+        settings_divider(ui);
+        ui.add_space(12.0);
+        section_label(ui, "3 · PROMPT (CÓMO PEDIR EL SRT)");
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Editable: usá {lyrics} donde va la letra. Si lo dejás vacío se usa el prompt por defecto.")
+                .size(11.0)
+                .color(muted()),
+        );
         ui.add_space(8.0);
-        field_label(ui, "PROMPT (USÁ {lyrics} DONDE VA LA LETRA)");
         ui.add(
             egui::TextEdit::multiline(&mut self.settings.gemini_prompt)
-                .desired_rows(3)
+                .desired_rows(5)
                 .desired_width(f32::INFINITY)
-                .hint_text(sincro::gemini::DEFAULT_PROMPT),
+                .hint_text("Escribí acá tu prompt o dejalo vacío para usar el de por defecto."),
         );
-        let _ = transparent;
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if ghost_button(ui, "Restaurar prompt por defecto")
+                .on_hover_text("Escribe el prompt original completo en el campo para que lo puedas editar")
+                .clicked()
+            {
+                self.settings.gemini_prompt = sincro::gemini::DEFAULT_PROMPT.to_string();
+            }
+            if ghost_button(ui, "Vaciar").clicked() {
+                self.settings.gemini_prompt.clear();
+            }
+            if self.settings.gemini_prompt.trim().is_empty() {
+                ui.label(
+                    RichText::new("Usando el prompt por defecto").size(10.5).color(dim()),
+                );
+            }
+        });
     }
 
     fn settings_section_datos(&mut self, ui: &mut egui::Ui, transparent: bool) {
@@ -2234,8 +2443,9 @@ impl App {
                     .color(dim()),
             );
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
             if ghost_button(ui, "Ver proyectos").clicked() {
                 self.view = View::Projects;
             }
@@ -2244,9 +2454,10 @@ impl App {
                 let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(14.0);
         field_label(ui, "CARPETA DE EXPORTADOS");
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
             let hint = self.default_export_dir().to_string_lossy().to_string();
             let w = (ui.available_width() - 84.0).max(120.0);
             ui.add(
@@ -2262,7 +2473,7 @@ impl App {
                 self.settings.export_dir = dir.to_string_lossy().to_string();
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         switch_row(
             ui,
             "Preguntar siempre dónde guardar cada exportación",
@@ -2310,7 +2521,7 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut egui::Ui, transparent: bool) {
         egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(18, 12))
+            .inner_margin(egui::Margin::symmetric(22, 16))
             .show(ui, |ui| {
                 self.settings_page_inner(ui, transparent);
             });
@@ -2334,7 +2545,7 @@ impl App {
                 );
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(14.0);
 
         let total_w = ui.available_width();
         let narrow = total_w < 800.0;
@@ -2425,9 +2636,9 @@ impl App {
     }
 
     fn settings_single_card(&mut self, ui: &mut egui::Ui, transparent: bool, idx: usize) {
-        let width = (ui.available_width() - 36.0).max(200.0);
+        let width = (ui.available_width() - 44.0).max(200.0);
         card_frame(transparent)
-            .inner_margin(egui::Margin::symmetric(18, 16))
+            .inner_margin(egui::Margin::symmetric(22, 20))
             .show(ui, |ui| {
                 ui.set_width(width);
                 match idx {
@@ -4593,25 +4804,8 @@ impl eframe::App for App {
                         }
                         None => "Notificaciones".to_string(),
                     };
-                    let bell = ui.add(
-                        egui::Button::new(RichText::new("🔔").size(13.0).color(if self.notices.is_empty() {
-                            dim()
-                        } else {
-                            text()
-                        }))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(7))
-                        .min_size(egui::vec2(30.0, 26.0)),
-                    );
-                    if !self.notices.is_empty() || active.is_some() {
-                        let dot_col = if active.is_some() { accent() } else { WARN };
-                        ui.painter().circle_filled(
-                            egui::pos2(bell.rect.right() - 7.0, bell.rect.top() + 6.0),
-                            3.0,
-                            dot_col,
-                        );
-                    }
+                    let bell = bell_button(ui, &self.notices, self.notices_open);
+                    self.bell_rect = Some(bell.rect);
                     if bell.on_hover_text(bell_tip).clicked() {
                         self.notices_open = !self.notices_open;
                     }
@@ -6642,70 +6836,205 @@ impl eframe::App for App {
         }
 
         if self.notices_open {
-            let mut open = true;
-            egui::Window::new("Notificaciones")
-                .open(&mut open)
-                .collapsible(false)
-                .default_width(380.0)
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.notices_open = false;
+            }
+            let screen = ctx.content_rect();
+            let anchor = self.bell_rect.unwrap_or_else(|| {
+                egui::Rect::from_min_size(
+                    egui::pos2(screen.right() - 160.0, 44.0),
+                    egui::vec2(34.0, 26.0),
+                )
+            });
+            let panel_w = 352.0_f32.min((screen.width() - 24.0).max(240.0));
+            let x = (anchor.right() - panel_w).clamp(
+                screen.left() + 12.0,
+                (screen.right() - panel_w - 12.0).max(screen.left() + 12.0),
+            );
+            let y = anchor.bottom() + 8.0;
+            let area = egui::Area::new(egui::Id::unique("notices-popup"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(x, y))
+                .constrain(true)
                 .show(&ctx, |ui| {
-                    if self.notices.is_empty() {
-                        ui.label(
-                            RichText::new("No hay notificaciones.").size(12.0).color(muted()),
-                        );
-                    }
-                    let mut dismiss: Option<u64> = None;
-                    for n in &self.notices {
-                        ui.horizontal(|ui| {
-                            let (r, _) =
-                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-                            ui.painter().circle_filled(r.center(), 3.5, n.kind.color());
-                            ui.vertical(|ui| {
+                    egui::Frame::new()
+                        .fill({
+                            let (sr, sg, sb) = surface_rgb();
+                            Color32::from_rgba_unmultiplied(sr, sg, sb, 250)
+                        })
+                        .stroke(Stroke::new(1.0, border()))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(egui::Margin::symmetric(14, 12))
+                        .shadow(egui::Shadow {
+                            offset: [0, 12],
+                            blur: 28,
+                            spread: 0,
+                            color: Color32::from_black_alpha(110),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(panel_w - 28.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.label(
-                                    RichText::new(&n.title).size(12.5).color(text()).strong(),
+                                    RichText::new("Notificaciones")
+                                        .font(bold(13.0))
+                                        .color(text()),
                                 );
-                                if !n.detail.is_empty() {
+                                if !self.notices.is_empty() {
+                                    pill(
+                                        ui,
+                                        &self.notices.len().to_string(),
+                                        muted(),
+                                        glass(transparent, 26, 31, 48, 220),
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if !self.notices.is_empty()
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Limpiar todo")
+                                                            .size(11.0)
+                                                            .color(muted()),
+                                                    )
+                                                    .fill(Color32::TRANSPARENT)
+                                                    .stroke(Stroke::NONE)
+                                                    .corner_radius(CornerRadius::same(8)),
+                                                )
+                                                .on_hover_text("Eliminar todas las notificaciones")
+                                                .clicked()
+                                        {
+                                            self.notices.clear();
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(10.0);
+                            settings_divider(ui);
+                            ui.add_space(10.0);
+                            if self.notices.is_empty() {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(18.0);
+                                    let (r, _) = ui.allocate_exact_size(
+                                        egui::vec2(24.0, 24.0),
+                                        Sense::hover(),
+                                    );
+                                    paint_bell(ui.painter(), r.center(), 18.0, dim());
+                                    ui.add_space(10.0);
                                     ui.label(
-                                        RichText::new(&n.detail).size(11.0).color(muted()),
+                                        RichText::new("No hay notificaciones.")
+                                            .size(12.0)
+                                            .color(muted()),
                                     );
-                                }
-                                if let Some(p) = n.progress {
-                                    ui.add(
-                                        egui::ProgressBar::new(p.clamp(0.0, 1.0))
-                                            .desired_width(260.0)
-                                            .animate(true),
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new("Las descargas y avisos aparecen acá.")
+                                            .size(10.5)
+                                            .color(dim()),
                                     );
+                                    ui.add_space(18.0);
+                                });
+                            } else {
+                                let max_h = (screen.height() - y - 64.0).clamp(160.0, 360.0);
+                                let mut dismiss: Option<u64> = None;
+                                egui::ScrollArea::vertical()
+                                    .max_height(max_h)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 8.0;
+                                        for n in &self.notices {
+                                            egui::Frame::new()
+                                                .fill(glass(transparent, 28, 33, 52, 230))
+                                                .corner_radius(CornerRadius::same(10))
+                                                .inner_margin(egui::Margin::symmetric(12, 10))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal_top(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                                        let (dot, _) = ui.allocate_exact_size(
+                                                            egui::vec2(10.0, 18.0),
+                                                            Sense::hover(),
+                                                        );
+                                                        ui.painter().circle_filled(
+                                                            egui::pos2(
+                                                                dot.center().x,
+                                                                dot.center().y,
+                                                            ),
+                                                            4.0,
+                                                            n.kind.color(),
+                                                        );
+                                                        ui.vertical(|ui| {
+                                                            ui.spacing_mut().item_spacing.y = 3.0;
+                                                            ui.label(
+                                                                RichText::new(&n.title)
+                                                                    .size(12.5)
+                                                                    .color(text())
+                                                                    .strong(),
+                                                            );
+                                                            if !n.detail.is_empty() {
+                                                                ui.label(
+                                                                    RichText::new(&n.detail)
+                                                                        .size(11.0)
+                                                                        .color(muted()),
+                                                                );
+                                                            }
+                                                            if let Some(p) = n.progress {
+                                                                ui.add_space(4.0);
+                                                                ui.add(
+                                                                    egui::ProgressBar::new(
+                                                                        p.clamp(0.0, 1.0),
+                                                                    )
+                                                                    .desired_width(238.0)
+                                                                    .animate(true),
+                                                                );
+                                                            }
+                                                        });
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Min,
+                                                            ),
+                                                            |ui| {
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            RichText::new("✕")
+                                                                                .size(11.0)
+                                                                                .color(dim()),
+                                                                        )
+                                                                        .fill(Color32::TRANSPARENT)
+                                                                        .stroke(Stroke::NONE)
+                                                                        .corner_radius(
+                                                                            CornerRadius::same(6),
+                                                                        )
+                                                                        .min_size(egui::vec2(
+                                                                            22.0, 22.0,
+                                                                        )),
+                                                                    )
+                                                                    .on_hover_text("Descartar")
+                                                                    .clicked()
+                                                                {
+                                                                    dismiss = Some(n.id);
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                        }
+                                    });
+                                if let Some(id) = dismiss {
+                                    self.notices.retain(|n| n.id != id);
                                 }
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("✕").size(11.0).color(dim()),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .clicked()
-                                {
-                                    dismiss = Some(n.id);
-                                }
-                            });
+                            }
                         });
-                        ui.add_space(6.0);
-                    }
-                    if let Some(id) = dismiss {
-                        self.notices.retain(|n| n.id != id);
-                    }
-                    if !self.notices.is_empty() {
-                        ui.add_space(4.0);
-                        if ui
-                            .add(egui::Button::new(RichText::new("Limpiar todo").size(11.5)))
-                            .clicked()
-                        {
-                            self.notices.clear();
-                        }
-                    }
                 });
-            if !open {
+            // Cerrar al hacer clic fuera del panel (y fuera de la campana).
+            if self.notices_open
+                && ctx.input(|i| i.pointer.any_click())
+                && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+                && !area.response.rect.contains(pos)
+                && !self.bell_rect.map(|r| r.contains(pos)).unwrap_or(false)
+            {
                 self.notices_open = false;
             }
         }
@@ -6865,6 +7194,27 @@ fn main() -> eframe::Result {
                     app.settings_section = 2;
                 }
                 Ok("new") => app.reset_new_project(),
+                Ok("gemini") => {
+                    app.view = View::Settings;
+                    app.settings_section = 3;
+                }
+                Ok("notices") => {
+                    app.view = View::Settings;
+                    app.settings_section = 2;
+                    app.notices_open = true;
+                    app.notify(
+                        "Descargando modelo small",
+                        "Se descarga una sola vez; podés seguir usando la app.",
+                        NoticeKind::Info,
+                        Some(0.42),
+                    );
+                    app.notify(
+                        "Modelo descargado",
+                        "base ya está listo para transcribir.",
+                        NoticeKind::Ok,
+                        None,
+                    );
+                }
                 Ok("ia") => app.show_gemini = true,
                 _ => {}
             }

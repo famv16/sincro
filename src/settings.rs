@@ -114,12 +114,25 @@ impl Default for Settings {
     }
 }
 
+/// The Groq model is chosen from a fixed list; any other stored value
+/// (for example a hand-typed typo) falls back to the default model.
+pub fn normalize_groq_model(model: &str) -> String {
+    let model = model.trim();
+    if crate::whisper::GROQ_MODELS.iter().any(|(id, _)| *id == model) {
+        model.to_string()
+    } else {
+        default_groq_model()
+    }
+}
+
 pub fn load_settings() -> Settings {
     let path = app_data_dir().join("settings.json");
-    std::fs::read_to_string(path)
+    let mut settings: Settings = std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    settings.groq_model = normalize_groq_model(&settings.groq_model);
+    settings
 }
 
 pub fn save_settings(settings: &Settings) -> Result<(), String> {
@@ -179,6 +192,15 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, "b");
         assert_eq!(list[1].name, "a");
+    }
+
+    #[test]
+    fn normalize_groq_model_keeps_listed_models_and_fixes_typos() {
+        assert_eq!(normalize_groq_model("whisper-large-v3-turbo"), "whisper-large-v3-turbo");
+        assert_eq!(normalize_groq_model(" whisper-large-v3 "), "whisper-large-v3");
+        assert_eq!(normalize_groq_model("distil-whisper-large-v3-en"), "distil-whisper-large-v3-en");
+        assert_eq!(normalize_groq_model("whisper-lajrge-v3-turbo"), "whisper-large-v3-turbo");
+        assert_eq!(normalize_groq_model(""), "whisper-large-v3-turbo");
     }
 
     #[test]
