@@ -45,8 +45,8 @@ powershell -ExecutionPolicy Bypass -File build\package_windows.ps1
 build\run_windows_package.bat
 ```
 Outputs:
-- `dist\Sincro-1.0.2-windows-x64-setup.exe` — double-click installer (installs to `%LOCALAPPDATA%\Programs\Sincro`)
-- `dist\Sincro-1.0.2-windows-x64-portable.zip` — portable folder (exe + icon + README)
+- `dist\Sincro-1.0.0-windows-x64-setup.exe` — double-click installer (installs to `%LOCALAPPDATA%\Programs\Sincro`)
+- `dist\Sincro-1.0.0-windows-x64-portable.zip` — portable folder (exe + icon + README)
 
 NSIS can be installed with `winget install NSIS.NSIS`. The installer script is `build/installer_windows.nsi` and uses `assets/icon.ico`.
 
@@ -59,7 +59,7 @@ The installers are published as GitHub Releases of this repository:
 
 ### How to test on Windows
 1. Easiest: run the **Build installers** workflow on GitHub and download the `Sincro-windows-x64` artifact (installer + portable zip).
-2. On a Windows 10/11 machine (or VM): double-click `Sincro-1.0.2-windows-x64-setup.exe` → Next/Install → run Sincro from Start Menu. Load an SRT + audio from "Nuevo proyecto", press "Generar SRT con Whisper" or "Alinear con Groq/Whisper", and check notifications/progress.
+2. On a Windows 10/11 machine (or VM): double-click `Sincro-1.0.0-windows-x64-setup.exe` → Next/Install → run Sincro from Start Menu. Load an SRT + audio from "Nuevo proyecto", press "Generar SRT con Whisper" or "Alinear con Groq/Whisper", and check notifications/progress.
 3. Models are not bundled: the first transcription/alignment downloads only the selected model (with progress + cancel), so the installer stays small (~15 MB). Demucs is installed inside the app data folder on demand (no Python needed on the system).
 
 ## Models and data
