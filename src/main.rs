@@ -3340,6 +3340,34 @@ impl App {
             .size(10.5)
             .color(dim()),
         );
+        ui.add_space(12.0);
+        settings_divider(ui);
+        ui.add_space(10.0);
+        section_label(ui, "ALINEAR TU SRT USANDO GROQ");
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Sube el audio a Groq Whisper y usa sus tiempos de palabra para sincronizar tu SRT aunque esté mal sincronizado (no consume CPU ni descarga el modelo local; ignora Demucs).",
+            )
+            .size(10.5)
+            .color(dim()),
+        );
+        ui.add_space(8.0);
+        switch_row(
+            ui,
+            "Alinear con Groq (nube) en vez del modelo local",
+            &mut self.settings.whisper_align_groq,
+        );
+        if self.settings.whisper_align_groq
+            && self.settings.groq_api_key.trim().is_empty()
+        {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Falta la API key de Groq (arriba) para usar esto; mientras tanto se usa el modelo local.")
+                    .size(10.5)
+                    .color(WARN),
+            );
+        }
     }
 
     fn settings_section_gemini(&mut self, ui: &mut egui::Ui, transparent: bool) {
@@ -3485,10 +3513,10 @@ impl App {
         ui.add_space(14.0);
         settings_divider(ui);
         ui.add_space(12.0);
-        section_label(ui, "3 · PROMPT (CÓMO PEDIR EL SRT)");
+        section_label(ui, "3 · PROMPT (GEMINI Y RESPALDO DE TEXTO)");
         ui.add_space(6.0);
         ui.label(
-            RichText::new("Editable: usá {lyrics} donde va la letra. Si lo dejás vacío se usa el prompt por defecto.")
+            RichText::new("Se envía a Gemini o al respaldo de texto (OpenRouter/Groq/Ollama) con tu letra donde dice {lyrics}. Se guarda solo en tu configuración. No se usa para transcribir audio con Whisper/Groq (eso va sin prompt).")
                 .size(11.0)
                 .color(muted()),
         );
@@ -5213,7 +5241,11 @@ impl App {
         self.stats = None;
 
         let model = self.whisper_model();
-        if sincro::whisper::installed_model_bytes(&model).is_none() {
+        let cloud_align = self.settings.whisper_align_groq
+            && !self.settings.groq_api_key.trim().is_empty();
+        let groq_key = self.settings.groq_api_key.clone();
+        let groq_model = self.settings.groq_model.clone();
+        if !cloud_align && sincro::whisper::installed_model_bytes(&model).is_none() {
             self.inline_model_download = Some(model.clone());
             let has_notice = self
                 .model_notice
@@ -5234,7 +5266,11 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         self.worker_cancel = Some(cancel.clone());
         let wid = self.notify(
-            "Alineando con Whisper…",
+            if cloud_align {
+                "Alineando con Groq…"
+            } else {
+                "Alineando con Whisper…"
+            },
             "Podés cancelar desde acá o desde notificaciones.".to_string(),
             NoticeKind::Info,
             Some(0.0),
@@ -5250,6 +5286,15 @@ impl App {
                 let _ = tx_send.send(Msg::Progress(p, s.to_string()));
             };
             let result = (|| -> Result<(SrtFile, AlignStats), String> {
+                if cloud_align {
+                    send(0.10, "Subiendo el audio a Groq…");
+                    let words = transcribe_groq(&groq_key, &groq_model, &audio)?;
+                    if cancel_thread.load(Ordering::Relaxed) {
+                        return Err("Cancelado".to_string());
+                    }
+                    send(0.82, "Alineando subtítulos con los tiempos de Groq…");
+                    return align_srt_with_words(&srt, &words);
+                }
                 let samples = if separate {
                     send(0.04, "Separando voz con Demucs…");
                     let out_dir =
@@ -6982,6 +7027,8 @@ impl eframe::App for App {
                 }
 
                 // ---- topbar del editor ----
+                let cloud_align_ready = self.settings.whisper_align_groq
+                    && !self.settings.groq_api_key.trim().is_empty();
                 ui.horizontal(|ui| {
                     if ghost_button(ui, "← Proyectos")
                         .on_hover_text("Volver a la lista de proyectos (se guarda solo)")
@@ -7051,10 +7098,19 @@ impl eframe::App for App {
                                 });
                             });
                             ui.add_enabled_ui(align_ready, |ui| {
-                                if primary_button(ui, "Alinear con Whisper")
-                                    .on_hover_text(
-                                        "Transcribe el audio con Whisper y reajusta los tiempos del SRT",
-                                    )
+                                if primary_button(
+                                    ui,
+                                    if cloud_align_ready {
+                                        "Alinear con Groq"
+                                    } else {
+                                        "Alinear con Whisper"
+                                    },
+                                )
+                                    .on_hover_text(if cloud_align_ready {
+                                        "Sube el audio a Groq Whisper y sincroniza tu SRT con sus tiempos (nube, sin CPU)"
+                                    } else {
+                                        "Transcribe el audio con Whisper y reajusta los tiempos del SRT"
+                                    })
                                     .clicked()
                                 {
                                     self.start_alignment();
@@ -7088,8 +7144,15 @@ impl eframe::App for App {
                             });
                         } else {
                             ui.add_enabled_ui(align_ready, |ui| {
-                                if primary_button(ui, "Alinear")
-                                    .on_hover_text("Alinear con Whisper")
+                                if primary_button(
+                                    ui,
+                                    if cloud_align_ready { "Alinear Groq" } else { "Alinear" },
+                                )
+                                    .on_hover_text(if cloud_align_ready {
+                                        "Alinear con Groq (nube)"
+                                    } else {
+                                        "Alinear con Whisper"
+                                    })
                                     .clicked()
                                 {
                                     self.start_alignment();

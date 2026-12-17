@@ -37,6 +37,8 @@ pub struct Settings {
     pub blur: f32,
     #[serde(default = "default_video_preview")]
     pub video_preview: String,
+    #[serde(default)]
+    pub whisper_align_groq: bool,
     #[serde(default = "default_whisper_model")]
     pub whisper_model: String,
     #[serde(default)]
@@ -101,7 +103,7 @@ impl Default for Settings {
             gemini_api_key: String::new(),
             gemini_model: default_model(),
             transparent_window: true,
-            gemini_prompt: String::new(),
+            gemini_prompt: crate::gemini::DEFAULT_PROMPT.to_string(),
             theme: default_theme(),
             accent: default_accent(),
             glass_opacity: default_opacity(),
@@ -109,6 +111,7 @@ impl Default for Settings {
             glow_borders: true,
             blur: default_blur(),
             video_preview: default_video_preview(),
+            whisper_align_groq: false,
             whisper_model: default_whisper_model(),
             groq_api_key: String::new(),
             groq_model: default_groq_model(),
@@ -139,6 +142,9 @@ pub fn load_settings() -> Settings {
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
     settings.groq_model = normalize_groq_model(&settings.groq_model);
+    if settings.gemini_prompt.trim().is_empty() {
+        settings.gemini_prompt = crate::gemini::DEFAULT_PROMPT.to_string();
+    }
     settings
 }
 
@@ -208,6 +214,14 @@ mod tests {
         assert_eq!(normalize_groq_model("distil-whisper-large-v3-en"), "distil-whisper-large-v3-en");
         assert_eq!(normalize_groq_model("whisper-lajrge-v3-turbo"), "whisper-large-v3-turbo");
         assert_eq!(normalize_groq_model(""), "whisper-large-v3-turbo");
+    }
+
+    #[test]
+    fn defaults_include_prompt_and_local_alignment() {
+        let s = Settings::default();
+        assert!(!s.gemini_prompt.trim().is_empty());
+        assert!(s.gemini_prompt.contains("{lyrics}"));
+        assert!(!s.whisper_align_groq);
     }
 
     #[test]
