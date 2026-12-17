@@ -1,0 +1,47 @@
+name: Build installers
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libasound2-dev libgtk-3-dev librsvg2-bin
+      - name: Unit tests
+        run: cargo test
+      - name: Package Linux tarball
+        run: bash build/package_linux.sh
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sincro-linux-x64
+          path: |
+            dist/sincro-linux-x86_64.tar.gz
+            dist/SHA256SUMS.txt
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+      - name: Build and package Windows installer
+        shell: pwsh
+        run: ./build/package_windows.ps1
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sincro-windows-x64
+          path: |
+            dist/Sincro-*-windows-x64-setup.exe
+            dist/Sincro-*-windows-x64-portable.zip

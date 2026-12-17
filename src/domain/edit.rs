@@ -140,38 +140,77 @@ pub fn paste_cue(cues: &mut Vec<SrtCue>, template: &SrtCue, at_ms: i64) -> Resul
     Ok(())
 }
 
-/// Minimum cue duration kept by timeline dragging, so a block never becomes
-/// impossible to grab or grow again.
+/// Minimum cue duration kept by timeline dragging/resizing, so a block never
+/// becomes impossible to grab or grow again.
 pub const MIN_CUE_DURATION_MS: i64 = 100;
+/// Gap kept between adjacent cues (no overlaps are created by dragging).
+pub const CUE_GAP_MS: i64 = 10;
 
-/// Change a cue's timing without clamping against its neighbours: overlaps are
-/// allowed (the editor flags them as «⚠ solapa») and the cue keeps its duration
-/// when dragged. A minimum duration is enforced so small blocks can always be
-/// selected and enlarged again. Returns the final (start, end).
-pub fn resize_cue(cues: &mut [SrtCue], idx: usize, start_ms: i64, end_ms: i64) -> (i64, i64) {
+/// Which edge/operation is being dragged on the timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeMode {
+    Move,
+    Start,
+    End,
+}
+
+/// Change a cue's timing without overlapping its neighbours and without
+/// shrinking it: moving preserves the duration (clamped where it hits a
+/// neighbour), resizing clamps only the dragged edge and keeps at least
+/// `MIN_CUE_DURATION_MS`. Returns the final (start, end).
+pub fn resize_cue(
+    cues: &mut [SrtCue],
+    idx: usize,
+    start_ms: i64,
+    end_ms: i64,
+    mode: ResizeMode,
+) -> (i64, i64) {
     if idx >= cues.len() {
         return (start_ms, end_ms);
     }
-    let cur = &cues[idx];
-    let mut start = start_ms.max(0);
-    let mut end = end_ms.max(0);
-    if end - start < MIN_CUE_DURATION_MS {
-        // Elegir qué borde se movió: si se movió el inicio, se mantiene el fin;
-        // si se movió el fin, se mantiene el inicio.
-        let start_moved = (start - cur.start_ms).abs();
-        let end_moved = (end - cur.end_ms).abs();
-        if start_moved > end_moved {
-            start = (end - MIN_CUE_DURATION_MS).max(0);
-        } else {
-            end = start + MIN_CUE_DURATION_MS;
+    let prev_end = idx.checked_sub(1).map(|i| cues[i].end_ms);
+    let next_start = cues.get(idx + 1).map(|c| c.start_ms);
+    let cur_start = cues[idx].start_ms;
+    let cur_end = cues[idx].end_ms;
+    let min_start_bound = prev_end.map(|p| p + CUE_GAP_MS).unwrap_or(0).max(0);
+
+    let (new_start, new_end) = match mode {
+        ResizeMode::Move => {
+            let dur = (end_ms - start_ms).max(MIN_CUE_DURATION_MS);
+            let max_start_bound = next_start
+                .map(|n| n - CUE_GAP_MS - dur)
+                .unwrap_or(i64::MAX);
+            if min_start_bound > max_start_bound {
+                return (cur_start, cur_end);
+            }
+            let s = start_ms.clamp(min_start_bound, max_start_bound.max(min_start_bound));
+            (s, s + dur)
         }
-    }
-    if end <= start {
-        end = start + MIN_CUE_DURATION_MS;
-    }
-    cues[idx].start_ms = start;
-    cues[idx].end_ms = end;
-    (start, end)
+        ResizeMode::Start => {
+            let e = cur_end;
+            let max_start_bound = e - MIN_CUE_DURATION_MS;
+            if min_start_bound > max_start_bound {
+                return (cur_start, cur_end);
+            }
+            let s = start_ms.clamp(min_start_bound, max_start_bound);
+            (s, e)
+        }
+        ResizeMode::End => {
+            let s = cur_start;
+            let min_end_bound = s + MIN_CUE_DURATION_MS;
+            let max_end_bound = next_start
+                .map(|n| n - CUE_GAP_MS)
+                .unwrap_or(i64::MAX);
+            if min_end_bound > max_end_bound {
+                return (cur_start, cur_end);
+            }
+            let e = end_ms.clamp(min_end_bound, max_end_bound.max(min_end_bound));
+            (s, e)
+        }
+    };
+    cues[idx].start_ms = new_start;
+    cues[idx].end_ms = new_end;
+    (new_start, new_end)
 }
 
 #[cfg(test)]
@@ -288,28 +327,52 @@ mod tests {
     }
 
     #[test]
-    fn resize_allows_overlap_and_keeps_duration() {
+    fn move_clamps_without_overlap_and_keeps_duration() {
         let mut cues = sample();
-        // Mover el cue 1 a la izquierda solapando al 0 no debe encogerlo.
-        let (s, e) = resize_cue(&mut cues, 1, 1500, 3500);
-        assert_eq!((s, e), (1500, 3500));
-        assert_eq!(cues[1].end_ms - cues[1].start_ms, 2000);
-        assert_eq!((cues[0].start_ms, cues[0].end_ms), (1000, 4000));
-        // Agrandar el cue 0 hacia la derecha puede invadir al siguiente.
-        let (s, e) = resize_cue(&mut cues, 0, 1000, 6000);
-        assert_eq!((s, e), (1000, 6000));
+        // Mover el cue 1 encima del 0: se frena antes del 0 sin encogerse.
+        let (s, e) = resize_cue(&mut cues, 1, 1000, 3000, ResizeMode::Move);
+        assert_eq!(s, cues[0].end_ms + CUE_GAP_MS);
+        assert_eq!(e - s, 2000);
+        assert!(s >= cues[0].end_ms + CUE_GAP_MS);
+        // Agregar un tercero y mover el 1 contra el tercero: no lo achica.
+        cues.push(SrtCue::new(3, 9000, 10000, "fin"));
+        let (s2, e2) = resize_cue(&mut cues, 1, 8500, 10500, ResizeMode::Move);
+        assert_eq!(e2, 9000 - CUE_GAP_MS);
+        assert_eq!(e2 - s2, 2000);
     }
 
     #[test]
-    fn resize_keeps_min_duration_and_can_grow_again() {
+    fn resize_edges_clamp_against_neighbours_and_keep_min_duration() {
         let mut cues = sample();
-        // Achicar de más no lo colapsa a 0: queda en el mínimo y se puede volver a agrandar.
-        let (s, e) = resize_cue(&mut cues, 0, 1000, 60);
-        assert_eq!((s, e), (1000, 1000 + MIN_CUE_DURATION_MS));
-        let (s2, e2) = resize_cue(&mut cues, 0, 1000, 2500);
-        assert_eq!((s2, e2), (1000, 2500));
-        // Mover un bloque diminuto conserva al menos el mínimo.
-        let (s3, e3) = resize_cue(&mut cues, 0, 3000, 3030);
-        assert!(e3 - s3 >= MIN_CUE_DURATION_MS);
+        // Agrandar el fin del cue 0 no puede invadir al cue 1.
+        let (_, e) = resize_cue(&mut cues, 0, 1000, 6000, ResizeMode::End);
+        assert_eq!(e, 5000 - CUE_GAP_MS);
+        // Mover el inicio del cue 1 no puede invadir al cue 0.
+        let (s, e) = resize_cue(&mut cues, 1, 0, 7000, ResizeMode::Start);
+        assert_eq!(s, cues[0].end_ms + CUE_GAP_MS);
+        assert_eq!(e, 7000);
+        // Achicar de más mantiene el mínimo y luego se puede volver a agrandar.
+        let (s2, e2) = resize_cue(&mut cues, 0, 1000, 60, ResizeMode::End);
+        assert_eq!(e2 - s2, MIN_CUE_DURATION_MS);
+        let (_, e3) = resize_cue(&mut cues, 0, 1000, 2500, ResizeMode::End);
+        assert_eq!(e3, 2500);
+    }
+
+    #[test]
+    fn no_overlap_is_ever_created_by_resize() {
+        let mut cues = sample();
+        for (mode, s, e) in [
+            (ResizeMode::Move, 3000, 5000),
+            (ResizeMode::Move, 5000, 7000),
+            (ResizeMode::Start, 0, 7000),
+            (ResizeMode::End, 1000, 99999),
+        ] {
+            let (ns, ne) = resize_cue(&mut cues, 1, s, e, mode);
+            assert!(ne > ns);
+            assert!(ns >= cues[0].end_ms + CUE_GAP_MS, "solape con anterior: {ns}");
+        }
+        // El cue 0 no puede crecer dentro del cue 1.
+        let (_, e) = resize_cue(&mut cues, 0, 1000, 99999, ResizeMode::End);
+        assert!(e <= cues[1].start_ms - CUE_GAP_MS);
     }
 }
