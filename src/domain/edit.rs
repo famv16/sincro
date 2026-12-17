@@ -140,27 +140,34 @@ pub fn paste_cue(cues: &mut Vec<SrtCue>, template: &SrtCue, at_ms: i64) -> Resul
     Ok(())
 }
 
-/// Change a cue's timing, keeping a 50 ms gap from its neighbours and a
-/// positive duration. Returns the clamped (start, end).
+/// Minimum cue duration kept by timeline dragging, so a block never becomes
+/// impossible to grab or grow again.
+pub const MIN_CUE_DURATION_MS: i64 = 100;
+
+/// Change a cue's timing without clamping against its neighbours: overlaps are
+/// allowed (the editor flags them as «⚠ solapa») and the cue keeps its duration
+/// when dragged. A minimum duration is enforced so small blocks can always be
+/// selected and enlarged again. Returns the final (start, end).
 pub fn resize_cue(cues: &mut [SrtCue], idx: usize, start_ms: i64, end_ms: i64) -> (i64, i64) {
-    const GAP: i64 = 50;
     if idx >= cues.len() {
         return (start_ms, end_ms);
     }
-    let prev_end = idx.checked_sub(1).map(|i| cues[i].end_ms);
-    let next_start = cues.get(idx + 1).map(|c| c.start_ms);
-
+    let cur = &cues[idx];
     let mut start = start_ms.max(0);
-    if let Some(prev) = prev_end {
-        start = start.max(prev + GAP);
-    }
-    let mut end = end_ms.max(start + 1);
-    if let Some(next) = next_start {
-        end = end.min(next - GAP);
+    let mut end = end_ms.max(0);
+    if end - start < MIN_CUE_DURATION_MS {
+        // Elegir qué borde se movió: si se movió el inicio, se mantiene el fin;
+        // si se movió el fin, se mantiene el inicio.
+        let start_moved = (start - cur.start_ms).abs();
+        let end_moved = (end - cur.end_ms).abs();
+        if start_moved > end_moved {
+            start = (end - MIN_CUE_DURATION_MS).max(0);
+        } else {
+            end = start + MIN_CUE_DURATION_MS;
+        }
     }
     if end <= start {
-        // No room to move; keep the original timing.
-        return (cues[idx].start_ms, cues[idx].end_ms);
+        end = start + MIN_CUE_DURATION_MS;
     }
     cues[idx].start_ms = start;
     cues[idx].end_ms = end;
@@ -281,14 +288,28 @@ mod tests {
     }
 
     #[test]
-    fn resize_clamps_to_neighbours_and_keeps_positive_duration() {
+    fn resize_allows_overlap_and_keeps_duration() {
         let mut cues = sample();
-        let (s, e) = resize_cue(&mut cues, 1, 1500, 6800);
+        // Mover el cue 1 a la izquierda solapando al 0 no debe encogerlo.
+        let (s, e) = resize_cue(&mut cues, 1, 1500, 3500);
+        assert_eq!((s, e), (1500, 3500));
+        assert_eq!(cues[1].end_ms - cues[1].start_ms, 2000);
         assert_eq!((cues[0].start_ms, cues[0].end_ms), (1000, 4000));
-        assert_eq!(s, 4050);
-        assert_eq!(e, 6800);
-        let (s, _e) = resize_cue(&mut cues, 0, 0, 99999);
-        assert_eq!(s, 0);
-        assert_eq!(cues[0].end_ms, 4000);
+        // Agrandar el cue 0 hacia la derecha puede invadir al siguiente.
+        let (s, e) = resize_cue(&mut cues, 0, 1000, 6000);
+        assert_eq!((s, e), (1000, 6000));
+    }
+
+    #[test]
+    fn resize_keeps_min_duration_and_can_grow_again() {
+        let mut cues = sample();
+        // Achicar de más no lo colapsa a 0: queda en el mínimo y se puede volver a agrandar.
+        let (s, e) = resize_cue(&mut cues, 0, 1000, 60);
+        assert_eq!((s, e), (1000, 1000 + MIN_CUE_DURATION_MS));
+        let (s2, e2) = resize_cue(&mut cues, 0, 1000, 2500);
+        assert_eq!((s2, e2), (1000, 2500));
+        // Mover un bloque diminuto conserva al menos el mínimo.
+        let (s3, e3) = resize_cue(&mut cues, 0, 3000, 3030);
+        assert!(e3 - s3 >= MIN_CUE_DURATION_MS);
     }
 }

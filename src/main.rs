@@ -643,6 +643,28 @@ fn draw_logo(ui: &mut egui::Ui, size: f32) {
     }
 }
 
+fn inspector_btn(ui: &mut egui::Ui, label: &str, hint: &str, danger: bool) -> bool {
+    let (fg, fill, stroke) = if danger {
+        (
+            BAD,
+            Color32::from_rgba_unmultiplied(251, 113, 133, 22),
+            Color32::from_rgba_unmultiplied(251, 113, 133, 110),
+        )
+    } else {
+        (text(), Color32::TRANSPARENT, border())
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(11.0).color(fg))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(CornerRadius::same(9))
+            .min_size(egui::vec2(0.0, 26.0))
+            .wrap_mode(egui::TextWrapMode::Extend),
+    )
+    .on_hover_text(hint)
+    .clicked()
+}
+
 fn file_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(
@@ -1251,6 +1273,48 @@ fn srt_prompt_guide(srt: &SrtFile) -> String {
         out.push_str(word);
     }
     out
+}
+
+/// Parsea tiempos tipo `HH:MM:SS,mmm`, `MM:SS,mmm`, `SS,mmm` o `SS.mmm`.
+fn parse_cue_time_ms(raw: &str) -> Option<i64> {
+    let t = raw.trim().replace('.', ",");
+    if t.is_empty() {
+        return None;
+    }
+    let (clock, ms_part) = match t.rsplit_once(',') {
+        Some((c, m)) => (c, m),
+        None => (t.as_str(), ""),
+    };
+    let ms: i64 = if ms_part.is_empty() {
+        0
+    } else {
+        if !ms_part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let v: i64 = ms_part.parse().ok()?;
+        match ms_part.len() {
+            1 => v * 100,
+            2 => v * 10,
+            _ => v,
+        }
+    };
+    let parts: Vec<&str> = clock.split(':').collect();
+    let parse_part = |s: &str| -> Option<i64> {
+        if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    };
+    let (h, m, s) = match parts.as_slice() {
+        [h, m, s] => (parse_part(h)?, parse_part(m)?, parse_part(s)?),
+        [m, s] => (0, parse_part(m)?, parse_part(s)?),
+        [s] => (0, 0, parse_part(s)?),
+        _ => return None,
+    };
+    if m >= 60 || s >= 60 {
+        return None;
+    }
+    Some(((h * 3600 + m * 60 + s) * 1000 + ms).max(0))
 }
 
 fn peaks_cache_path(audio: &Path) -> PathBuf {
@@ -2113,7 +2177,7 @@ fn draw_timeline(
         && p.y < rect.bottom() - 30.0
     {
         if let Some((idx, block)) = blocks.iter().rev().find(|(_, r)| r.contains(p)) {
-            let edge = 10.0;
+            let edge = 10.0_f32.min(block.width() * 0.35).max(4.0);
             let on_edge =
                 (p.x - block.left()).abs() <= edge || (block.right() - p.x).abs() <= edge;
             ui.ctx().set_cursor_icon(if on_edge {
@@ -2230,7 +2294,7 @@ fn draw_timeline(
                 let Some(cue) = cues.iter().find(|c| c.idx == *idx) else {
                     continue;
                 };
-                let edge = 10.0;
+                let edge = 10.0_f32.min(block.width() * 0.35).max(4.0);
                 let mode = if (p.x - block.left()).abs() <= edge {
                     DragMode::Start
                 } else if (block.right() - p.x).abs() <= edge {
@@ -2480,6 +2544,11 @@ struct App {
     whisper_inspect: Option<String>,
     inspector_toggle: Option<bool>,
     text_edit_start: Option<(usize, String)>,
+    cue_time_idx: Option<usize>,
+    cue_time_base: (i64, i64),
+    cue_start_buf: String,
+    cue_end_buf: String,
+    cue_time_error: Option<String>,
     speed: f64,
     volume: f32,
     muted: bool,
@@ -2571,6 +2640,11 @@ impl Default for App {
             whisper_inspect: None,
             inspector_toggle: None,
             text_edit_start: None,
+            cue_time_idx: None,
+            cue_time_base: (0, 0),
+            cue_start_buf: String::new(),
+            cue_end_buf: String::new(),
+            cue_time_error: None,
             speed: 1.0,
             volume: 0.9,
             muted: false,
@@ -6659,185 +6733,347 @@ impl eframe::App for App {
         let mut do_merge_prev = false;
         let mut do_copy = false;
         let mut do_paste = false;
+        let mut apply_cue_times: Option<(usize, i64, i64)> = None;
+        let mut open_shortcuts = false;
         if self.view == View::Editor && self.srt.is_some() && inspector_visible {
+            // Mantener los campos de tiempo sincronizados con el cue elegido.
+            if let Some(i) = self.selected {
+                if let Some((cs, ce)) = self
+                    .srt
+                    .as_ref()
+                    .and_then(|srt| srt.cues.get(i))
+                    .map(|c| (c.start_ms, c.end_ms))
+                {
+                    if self.cue_time_idx != Some(i) || self.cue_time_base != (cs, ce) {
+                        self.cue_time_idx = Some(i);
+                        self.cue_time_base = (cs, ce);
+                        self.cue_start_buf = ms_to_timestamp(cs);
+                        self.cue_end_buf = ms_to_timestamp(ce);
+                        self.cue_time_error = None;
+                    }
+                }
+            } else {
+                self.cue_time_idx = None;
+            }
             egui::Panel::right("inspector")
                 .resizable(false)
-                .exact_size(280.0)
+                .exact_size(288.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(glass(transparent, 12, 16, 26, 214))
+                        .fill(glass(transparent, 12, 16, 26, 222))
+                        .stroke(Stroke::new(1.0, border()))
                         .inner_margin(egui::Margin::symmetric(14, 14)),
                 )
                 .show(ui, |ui| {
-                    section_label(ui, "INSPECTOR · SUBTÍTULO SELECCIONADO");
-                    ui.add_space(6.0);
-                    if let Some(i) = self.selected
-                        && let Some(srt) = &self.srt
-                        && let Some(cue) = srt.cues.get(i)
-                    {
-                        egui::Frame::new()
-                            .fill(surface(transparent))
-                            .stroke(Stroke::new(1.0, border()))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(12, 10))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(&cue.text).size(14.0).font(bold(14.0)));
-                                ui.add_space(6.0);
-                                for (k, v) in [
-                                    ("Inicio", ms_to_timestamp(cue.start_ms)),
-                                    ("Fin", ms_to_timestamp(cue.end_ms)),
-                                    ("Duración", format!("{} ms", cue.duration_ms())),
-                                    (
-                                        "Palabras",
-                                        format!("{}", cue.text.split_whitespace().count()),
-                                    ),
-                                ] {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(k).size(11.0).color(dim()));
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(v)
-                                                        .size(11.0)
-                                                        .monospace()
-                                                        .color(text()),
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                section_label(ui, "INSPECTOR");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if mini_button(ui, "Atajos")
+                                            .on_hover_text("Ver todos los atajos de teclado")
+                                            .clicked()
+                                        {
+                                            open_shortcuts = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(8.0);
+
+                            let selected_cue = self.selected.and_then(|i| {
+                                self.srt.as_ref().and_then(|srt| {
+                                    srt.cues.get(i).map(|c| {
+                                        (i, c.text.clone(), c.start_ms, c.end_ms, c.confidence)
+                                    })
+                                })
+                            });
+
+                            if let Some((sel_idx, cue_text, start_ms, end_ms, conf)) = selected_cue {
+                                egui::Frame::new()
+                                    .fill(glass(transparent, 22, 27, 46, 200))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(147, 133, 255, 120),
+                                    ))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(egui::Margin::symmetric(12, 11))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            pill(
+                                                ui,
+                                                &format!("#{:03}", sel_idx + 1),
+                                                Color32::from_rgb(199, 210, 254),
+                                                Color32::from_rgba_unmultiplied(124, 108, 246, 46),
+                                            );
+                                            if let Some(c) = conf {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        let (col, bg) = if c < 0.5 {
+                                                            (WARN, Color32::from_rgba_unmultiplied(251, 191, 36, 26))
+                                                        } else {
+                                                            (OK, Color32::from_rgba_unmultiplied(92, 242, 184, 26))
+                                                        };
+                                                        pill(ui, &format!("● {:.0} %", c * 100.0), col, bg);
+                                                    },
                                                 );
-                                            },
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                        ui.label(RichText::new(&cue_text).font(bold(13.5)).color(text()));
+                                        ui.add_space(8.0);
+                                        let field_w = ((ui.available_width() - 8.0) / 2.0).max(70.0);
+                                        let mut apply_now = false;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            ui.vertical(|ui| {
+                                                ui.label(RichText::new("INICIO").size(9.0).color(dim()).strong());
+                                                ui.add_space(3.0);
+                                                let r = ui.add_sized(
+                                                    [field_w, 26.0],
+                                                    egui::TextEdit::singleline(&mut self.cue_start_buf)
+                                                        .font(egui::FontSelection::from(FontId::monospace(11.0)))
+                                                        .margin(egui::Margin::symmetric(7, 5))
+                                                        .hint_text("00:00:00,000"),
+                                                );
+                                                if r.lost_focus() {
+                                                    apply_now = true;
+                                                }
+                                            });
+                                            ui.vertical(|ui| {
+                                                ui.label(RichText::new("FIN").size(9.0).color(dim()).strong());
+                                                ui.add_space(3.0);
+                                                let r = ui.add_sized(
+                                                    [field_w, 26.0],
+                                                    egui::TextEdit::singleline(&mut self.cue_end_buf)
+                                                        .font(egui::FontSelection::from(FontId::monospace(11.0)))
+                                                        .margin(egui::Margin::symmetric(7, 5))
+                                                        .hint_text("00:00:00,000"),
+                                                );
+                                                if r.lost_focus() {
+                                                    apply_now = true;
+                                                }
+                                            });
+                                        });
+                                        if apply_now {
+                                            match (
+                                                parse_cue_time_ms(&self.cue_start_buf),
+                                                parse_cue_time_ms(&self.cue_end_buf),
+                                            ) {
+                                                (Some(s), Some(e)) if e > s => {
+                                                    self.cue_time_error = None;
+                                                    self.cue_time_base = (s, e);
+                                                    self.cue_start_buf = ms_to_timestamp(s);
+                                                    self.cue_end_buf = ms_to_timestamp(e);
+                                                    apply_cue_times = Some((sel_idx, s, e));
+                                                }
+                                                (Some(_), Some(_)) => {
+                                                    self.cue_time_error = Some(
+                                                        "El fin debe ser mayor que el inicio".to_string(),
+                                                    );
+                                                }
+                                                _ => {
+                                                    self.cue_time_error = Some(
+                                                        "Formato: HH:MM:SS,mmm (ej. 00:00:46,180)"
+                                                            .to_string(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if let Some(err) = &self.cue_time_error {
+                                            ui.add_space(4.0);
+                                            ui.label(RichText::new(err).size(10.0).color(BAD));
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Duración {} ms · {} palabras · Enter para aplicar",
+                                                end_ms - start_ms,
+                                                cue_text.split_whitespace().count()
+                                            ))
+                                            .size(9.5)
+                                            .color(dim()),
                                         );
                                     });
-                                }
-                            });
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.add_enabled_ui(self.audio.is_some(), |ui| {
-                                if ui
-                                    .button("Partir aquí")
-                                    .on_hover_text("Parte el subtítulo en la posición del cabezal")
-                                    .clicked()
-                                {
-                                    do_split = true;
-                                }
-                            });
-                            if ui
-                                .button("Fusionar ↓")
-                                .on_hover_text("Une el texto con el subtítulo siguiente")
-                                .clicked()
-                            {
-                                do_merge = true;
-                            }
-                            if ui
-                                .button("Borrar")
-                                .on_hover_text("Elimina este subtítulo")
-                                .clicked()
-                            {
-                                do_delete = true;
-                            }
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Mover").size(11.0).color(dim()));
-                            if ui.button("↑ Subir").clicked() {
-                                do_up = true;
-                            }
-                            if ui.button("↓ Bajar").clicked() {
-                                do_down = true;
-                            }
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button("＋ Nuevo (N)")
-                                .on_hover_text(
-                                    "Agrega un subtítulo en el cabezal (parte si ya hay uno)",
-                                )
-                                .clicked()
-                            {
-                                do_add_here = true;
-                            }
-                            if ui
-                                .button("Fusionar ↑")
-                                .on_hover_text("Une con el subtítulo anterior")
-                                .clicked()
-                            {
-                                do_merge_prev = true;
-                            }
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button("Copiar")
-                                .on_hover_text("Ctrl+C — copia el subtítulo")
-                                .clicked()
-                            {
-                                do_copy = true;
-                            }
-                            ui.add_enabled_ui(self.clipboard_cue.is_some(), |ui| {
-                                if ui
-                                    .button("Pegar en cabezal")
-                                    .on_hover_text("Ctrl+V — pega el subtítulo copiado")
-                                    .clicked()
-                                {
-                                    do_paste = true;
-                                }
-                            });
-                        });
-                    } else {
-                        ui.label(
-                            RichText::new("Elegí un subtítulo de la lista")
-                                .size(12.0)
-                                .color(dim()),
-                        );
-                    }
+                                ui.add_space(10.0);
 
-                    ui.add_space(14.0);
-                    section_label(ui, "RESUMEN DE ALINEACIÓN");
-                    ui.add_space(6.0);
-                    if let Some(stats) = &self.stats {
-                        ui.horizontal(|ui| {
-                            stat_box(
-                                ui,
-                                transparent,
-                                &stats.total_words.to_string(),
-                                "palabras",
-                                text(),
-                            );
-                            stat_box(
-                                ui,
-                                transparent,
-                                &stats.matched_words.to_string(),
-                                "emparejadas",
-                                OK,
-                            );
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            stat_box(
-                                ui,
-                                transparent,
-                                &stats.missed_words.to_string(),
-                                "interpoladas",
-                                WARN,
-                            );
-                            stat_box(
-                                ui,
-                                transparent,
-                                &self.warnings.len().to_string(),
-                                "advertencias",
-                                BAD,
-                            );
-                        });
-                    } else {
-                        ui.label(
-                            RichText::new("Alinear con Whisper para ver estadísticas")
-                                .size(12.0)
-                                .color(dim()),
-                        );
-                    }
+                                section_label(ui, "TIEMPOS");
+                                ui.add_space(5.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                    ui.add_enabled_ui(self.audio.is_some(), |ui| {
+                                        if inspector_btn(
+                                            ui,
+                                            "Partir aquí",
+                                            "Partir el subtítulo en el cabezal (S)",
+                                            false,
+                                        ) {
+                                            do_split = true;
+                                        }
+                                    });
+                                    if inspector_btn(
+                                        ui,
+                                        "Fusionar ↓",
+                                        "Unir el texto con el subtítulo siguiente",
+                                        false,
+                                    ) {
+                                        do_merge = true;
+                                    }
+                                    if inspector_btn(
+                                        ui,
+                                        "Borrar",
+                                        "Eliminar este subtítulo (Supr)",
+                                        true,
+                                    ) {
+                                        do_delete = true;
+                                    }
+                                });
+                                ui.add_space(8.0);
+                                section_label(ui, "ORDEN");
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                    if inspector_btn(ui, "↑ Subir", "Mover antes en la lista", false) {
+                                        do_up = true;
+                                    }
+                                    if inspector_btn(ui, "↓ Bajar", "Mover después en la lista", false) {
+                                        do_down = true;
+                                    }
+                                });
+                                ui.add_space(8.0);
+                                section_label(ui, "CREAR Y PORTAPAPELES");
+                                ui.add_space(5.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                    if inspector_btn(
+                                        ui,
+                                        "＋ Nuevo",
+                                        "Agregar subtítulo en el cabezal (N)",
+                                        false,
+                                    ) {
+                                        do_add_here = true;
+                                    }
+                                    if inspector_btn(
+                                        ui,
+                                        "Fusionar ↑",
+                                        "Unir con el subtítulo anterior",
+                                        false,
+                                    ) {
+                                        do_merge_prev = true;
+                                    }
+                                    if inspector_btn(
+                                        ui,
+                                        "Copiar",
+                                        "Copiar el subtítulo (Ctrl+C)",
+                                        false,
+                                    ) {
+                                        do_copy = true;
+                                    }
+                                    ui.add_enabled_ui(self.clipboard_cue.is_some(), |ui| {
+                                        if inspector_btn(
+                                            ui,
+                                            "Pegar",
+                                            "Pegar en el cabezal (Ctrl+V)",
+                                            false,
+                                        ) {
+                                            do_paste = true;
+                                        }
+                                    });
+                                });
+                            } else {
+                                egui::Frame::new()
+                                    .fill(surface(transparent))
+                                    .stroke(Stroke::new(1.0, border()))
+                                    .corner_radius(CornerRadius::same(11))
+                                    .inner_margin(egui::Margin::symmetric(12, 12))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("Ningún subtítulo seleccionado")
+                                                .size(11.5)
+                                                .color(text()),
+                                        );
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            RichText::new("Hacé clic en uno de la lista o en la línea de tiempo.")
+                                                .size(10.5)
+                                                .color(dim()),
+                                        );
+                                    });
+                            }
 
-                    ui.add_space(14.0);
-                    section_label(ui, "ARCHIVOS DEL PROYECTO");
-                    ui.add_space(6.0);
+                            ui.add_space(14.0);
+                            settings_divider(ui);
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                section_label(ui, "RESUMEN DE ALINEACIÓN");
+                                if let Some(stats) = &self.stats {
+                                    let matched = stats.total_words.saturating_sub(stats.missed_words);
+                                    let pct = if stats.total_words > 0 {
+                                        (matched as f32 / stats.total_words as f32 * 100.0).round() as i32
+                                    } else {
+                                        100
+                                    };
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let col = if pct >= 80 { OK } else if pct >= 60 { WARN } else { BAD };
+                                            pill(
+                                                ui,
+                                                &format!("{pct}% coincidencia"),
+                                                col,
+                                                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 26),
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+                            ui.add_space(6.0);
+                            if let Some(stats) = &self.stats {
+                                let box_w = ((ui.available_width() - 6.0) / 2.0).max(90.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    stat_box_w(ui, transparent, &stats.total_words.to_string(), "palabras", text(), box_w);
+                                    stat_box_w(ui, transparent, &stats.matched_words.to_string(), "emparejadas", OK, box_w);
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    stat_box_w(ui, transparent, &stats.missed_words.to_string(), "interpoladas", WARN, box_w);
+                                    stat_box_w(ui, transparent, &self.warnings.len().to_string(), "advertencias", BAD, box_w);
+                                });
+                                let matched = stats.total_words.saturating_sub(stats.missed_words);
+                                let pct = if stats.total_words > 0 {
+                                    matched as f32 / stats.total_words as f32
+                                } else {
+                                    1.0
+                                };
+                                if pct < 0.60 {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("Poca coincidencia: probá activar «Separar voz (Demucs)», un modelo Whisper más grande o elegir el idioma del audio en Configuración › Whisper.")
+                                            .size(10.0)
+                                            .color(WARN),
+                                    );
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("Alineá con Whisper para ver la coincidencia y las advertencias.")
+                                        .size(10.5)
+                                        .color(dim()),
+                                );
+                            }
+
+                            ui.add_space(14.0);
+                            settings_divider(ui);
+                            ui.add_space(10.0);
+                            section_label(ui, "ARCHIVOS DEL PROYECTO");
+                            ui.add_space(6.0);
                     // SRT
                     {
                         let name = self
@@ -6902,8 +7138,39 @@ impl eframe::App for App {
                             .size(10.0)
                             .color(dim()),
                     );
+                        });
                 });
-
+        }
+        if let Some((idx, s_ms, e_ms)) = apply_cue_times {
+            if let Some(srt) = &self.srt {
+                self.undo.push(srt.cues.clone());
+                self.redo.clear();
+            }
+            let mut validated = None;
+            if let Some(srt) = &mut self.srt {
+                if let Some(cue) = srt.cues.get_mut(idx) {
+                    cue.start_ms = s_ms;
+                    cue.end_ms = e_ms;
+                }
+                validated = Some(srt.validate());
+            }
+            if let Some(w) = validated {
+                self.warnings = w;
+            }
+            self.cue_time_idx = Some(idx);
+            self.cue_time_base = (s_ms, e_ms);
+            self.cue_start_buf = ms_to_timestamp(s_ms);
+            self.cue_end_buf = ms_to_timestamp(e_ms);
+            self.cue_time_error = None;
+            self.refresh_loop();
+            self.save_project_now();
+            self.selected = Some(idx);
+            self.list_scroll = Some(idx);
+            self.status = "Tiempos actualizados".to_string();
+        }
+        if open_shortcuts {
+            self.view = View::Settings;
+            self.settings_section = 5;
         }
         if do_split {
             self.split_at_playhead();
@@ -9315,16 +9582,25 @@ impl eframe::App for App {
     }
 }
 
-fn stat_box(ui: &mut egui::Ui, transparent: bool, value: &str, label: &str, color: Color32) {
+fn stat_box_w(
+    ui: &mut egui::Ui,
+    transparent: bool,
+    value: &str,
+    label: &str,
+    color: Color32,
+    width: f32,
+) {
     egui::Frame::new()
         .fill(surface2(transparent))
+        .stroke(Stroke::new(1.0, Color32::from_white_alpha(14)))
         .corner_radius(CornerRadius::same(11))
-        .inner_margin(egui::Margin::symmetric(11, 9))
+        .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.vertical(|ui| {
-                ui.set_width(104.0);
-                ui.label(RichText::new(value).font(bold(19.0)).color(color));
-                ui.label(RichText::new(label).size(10.0).color(dim()));
+                ui.set_width((width - 20.0).max(40.0));
+                ui.label(RichText::new(value).font(bold(18.0)).color(color));
+                ui.add_space(1.0);
+                ui.label(RichText::new(label).size(9.5).color(dim()));
             });
         });
 }
@@ -9522,6 +9798,19 @@ mod tests {
             download_notice_detail("Transcribiendo con Whisper…"),
             "Transcribiendo con Whisper…"
         );
+    }
+
+    #[test]
+    fn cue_time_parser_accepts_common_formats() {
+        assert_eq!(parse_cue_time_ms("00:00:46,180"), Some(46180));
+        assert_eq!(parse_cue_time_ms("00:00:46.180"), Some(46180));
+        assert_eq!(parse_cue_time_ms("0:46,18"), Some(46180));
+        assert_eq!(parse_cue_time_ms("46,180"), Some(46180));
+        assert_eq!(parse_cue_time_ms("1:02:03,4"), Some(3_723_400));
+        assert_eq!(parse_cue_time_ms("  "), None);
+        assert_eq!(parse_cue_time_ms("abc"), None);
+        assert_eq!(parse_cue_time_ms("00:61:00,000"), None);
+        assert_eq!(parse_cue_time_ms("00:00:00,12a"), None);
     }
 
     #[test]
