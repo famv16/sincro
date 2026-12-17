@@ -1430,6 +1430,9 @@ struct App {
     gemini_rx: Option<Receiver<Result<String, String>>>,
     separate_vocals: bool,
     has_demucs: bool,
+    demucs_cmd: Vec<String>,
+    demucs_rx: Option<Receiver<Result<(), String>>>,
+    demucs_notice: Option<u64>,
     speed: f64,
     volume: f32,
     muted: bool,
@@ -1468,6 +1471,8 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         let settings = load_settings();
+        let demucs_cmd = sincro::system::demucs_command();
+        let has_demucs = !demucs_cmd.is_empty();
         Self {
             srt: None,
             path: None,
@@ -1500,10 +1505,10 @@ impl Default for App {
             gemini_busy: false,
             gemini_rx: None,
             separate_vocals: false,
-            has_demucs: std::process::Command::new("demucs")
-                .arg("--version")
-                .output()
-                .is_ok(),
+            has_demucs,
+            demucs_cmd,
+            demucs_rx: None,
+            demucs_notice: None,
             speed: 1.0,
             volume: 0.9,
             muted: false,
@@ -1881,6 +1886,20 @@ impl App {
         let env_model = std::env::var("SINCRO_MODEL")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let threads = sincro::system::cpu_threads();
+        let ram_gb = sincro::system::total_ram_gb();
+        ui.label(
+            RichText::new(format!(
+                "Tu PC: {threads} hilos de CPU{}",
+                match ram_gb {
+                    Some(g) => format!(" · {g:.0} GB de RAM"),
+                    None => String::new(),
+                }
+            ))
+            .size(11.0)
+            .color(muted()),
+        );
+        ui.add_space(6.0);
         let mut choose: Option<String> = None;
         let mut download: Option<String> = None;
         for (id, desc) in MODEL_OPTIONS {
@@ -1898,21 +1917,29 @@ impl App {
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(*id).font(bold(12.5)).color(text()));
-                        ui.label(RichText::new(*desc).size(10.5).color(dim()));
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(*id).font(bold(12.5)).color(text()));
+                                let rating =
+                                    sincro::system::model_rating(id, threads, ram_gb);
+                                let rcol = match rating {
+                                    sincro::system::Rating::Recommended => OK,
+                                    sincro::system::Rating::Regular => WARN,
+                                    sincro::system::Rating::NotRecommended => BAD,
+                                };
+                                ui.label(
+                                    RichText::new(format!("· {}", rating.label()))
+                                        .size(10.5)
+                                        .color(rcol),
+                                );
+                            });
+                            ui.label(RichText::new(*desc).size(10.5).color(dim()));
+                        });
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 match installed {
                                     Some(bytes) if !downloading => {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "✓ {:.0} MB",
-                                                bytes as f32 / 1_048_576.0
-                                            ))
-                                            .size(10.5)
-                                            .color(OK),
-                                        );
                                         if active {
                                             ui.label(
                                                 RichText::new("● en uso").size(10.5).color(OK),
@@ -1928,6 +1955,14 @@ impl App {
                                         {
                                             choose = Some((*id).to_string());
                                         }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "✓ {:.0} MB",
+                                                bytes as f32 / 1_048_576.0
+                                            ))
+                                            .size(10.5)
+                                            .color(OK),
+                                        );
                                     }
                                     Some(_) => {
                                         ui.label(
@@ -1944,18 +1979,6 @@ impl App {
                                                     .color(muted()),
                                             );
                                         } else {
-                                            if active {
-                                                ui.label(
-                                                    RichText::new("● elegido")
-                                                        .size(10.5)
-                                                        .color(accent()),
-                                                );
-                                            }
-                                            ui.label(
-                                                RichText::new("no instalado")
-                                                    .size(10.5)
-                                                    .color(dim()),
-                                            );
                                             if ui
                                                 .add(
                                                     egui::Button::new(
@@ -1966,6 +1989,19 @@ impl App {
                                                 .clicked()
                                             {
                                                 download = Some((*id).to_string());
+                                            }
+                                            ui.label(
+                                                RichText::new("no instalado")
+                                                    .size(10.5)
+                                                    .color(dim()),
+                                            );
+                                            if active {
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new("● elegido")
+                                                        .size(10.5)
+                                                        .color(accent()),
+                                                );
                                             }
                                         }
                                     }
@@ -1999,10 +2035,17 @@ impl App {
                 .color(dim()),
             );
         }
-        ui.add_space(10.0);
-        let mut enabled_click = false;
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(self.has_demucs, |ui| {
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new("SEPARAR VOZ ANTES DE TRANSCRIBIR (DEMUCS)")
+                .size(9.5)
+                .color(dim())
+                .strong(),
+        );
+        ui.add_space(4.0);
+        if self.has_demucs {
+            let mut enabled_click = false;
+            ui.horizontal(|ui| {
                 enabled_click = toggle_switch(ui, &mut self.separate_vocals).clicked();
                 ui.add_space(4.0);
                 ui.label(
@@ -2010,12 +2053,46 @@ impl App {
                         .size(12.0)
                         .color(muted()),
                 );
+                ui.label(RichText::new("✓ instalado").size(10.5).color(OK));
             });
-        });
-        let _ = enabled_click;
-        if !self.has_demucs {
+            let _ = enabled_click;
             ui.label(
-                RichText::new("Requiere Demucs instalado (pip install demucs)")
+                RichText::new("Mejora la transcripción de canciones: separa la voz de la música antes de Whisper.")
+                    .size(10.5)
+                    .color(dim()),
+            );
+        } else if self.demucs_rx.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Instalando Demucs con pip… (puede tardar varios minutos)")
+                        .size(11.5)
+                        .color(muted()),
+                );
+            });
+            ui.label(
+                RichText::new("Mirá el progreso en las notificaciones (icono arriba a la derecha).")
+                    .size(10.5)
+                    .color(dim()),
+            );
+        } else {
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("⬇ Instalar Demucs").size(11.5))
+                            .corner_radius(CornerRadius::same(9)),
+                    )
+                    .on_hover_text(
+                        "Instala Demucs con pip en tu usuario (Linux y Windows). Necesita Python 3 y ~2 GB de descarga.",
+                    )
+                    .clicked()
+                {
+                    self.start_demucs_install();
+                }
+                ui.label(RichText::new("no instalado").size(10.5).color(dim()));
+            });
+            ui.label(
+                RichText::new("Usa tu Python 3 (pip install --user demucs). Necesita internet y ~2 GB (PyTorch). Todo corre local.")
                     .size(10.5)
                     .color(dim()),
             );
@@ -3457,6 +3534,7 @@ impl App {
         let cloud_model = self.settings.groq_model.clone();
         let model = self.whisper_model();
         let separate = self.separate_vocals && self.has_demucs && !cloud;
+        let demucs_cmd = self.demucs_cmd.clone();
         if !cloud
             && sincro::whisper::installed_model_bytes(&model).is_none()
             && self.model_notice.is_none()
@@ -3491,12 +3569,17 @@ impl App {
                     send(0.04, "Separando voz con Demucs…");
                     let out_dir =
                         std::env::temp_dir().join(format!("sincro-demucs-{}", std::process::id()));
-                    let status = std::process::Command::new("demucs")
-                        .args(["--two-stems", "vocals", "-n", "htdemucs", "-o"])
-                        .arg(&out_dir)
-                        .arg(&audio)
-                        .status()
-                        .map_err(|e| format!("no se pudo ejecutar demucs: {e}"))?;
+                    let status = if demucs_cmd.is_empty() {
+                        return Err("Demucs no está instalado".to_string());
+                    } else {
+                        let mut cmd = std::process::Command::new(&demucs_cmd[0]);
+                        cmd.args(&demucs_cmd[1..])
+                            .args(["--two-stems", "vocals", "-n", "htdemucs", "-o"])
+                            .arg(&out_dir)
+                            .arg(&audio)
+                            .status()
+                    }
+                    .map_err(|e| format!("no se pudo ejecutar demucs: {e}"))?;
                     if !status.success() {
                         return Err("Demucs falló al separar la voz".to_string());
                     }
@@ -3573,6 +3656,7 @@ impl App {
             self.model_notice = Some(id);
         }
         let separate = self.separate_vocals && self.has_demucs;
+        let demucs_cmd = self.demucs_cmd.clone();
         std::thread::spawn(move || {
             let tx_progress = tx.clone();
             let tx_send = tx.clone();
@@ -3585,12 +3669,17 @@ impl App {
                     send(0.04, "Separando voz con Demucs…");
                     let out_dir =
                         std::env::temp_dir().join(format!("sincro-demucs-{}", std::process::id()));
-                    let status = std::process::Command::new("demucs")
-                        .args(["--two-stems", "vocals", "-n", "htdemucs", "-o"])
-                        .arg(&out_dir)
-                        .arg(&audio)
-                        .status()
-                        .map_err(|e| format!("no se pudo ejecutar demucs: {e}"))?;
+                    let status = if demucs_cmd.is_empty() {
+                        return Err("Demucs no está instalado".to_string());
+                    } else {
+                        let mut cmd = std::process::Command::new(&demucs_cmd[0]);
+                        cmd.args(&demucs_cmd[1..])
+                            .args(["--two-stems", "vocals", "-n", "htdemucs", "-o"])
+                            .arg(&out_dir)
+                            .arg(&audio)
+                            .status()
+                    }
+                    .map_err(|e| format!("no se pudo ejecutar demucs: {e}"))?;
                     if !status.success() {
                         return Err("Demucs falló al separar la voz".to_string());
                     }
@@ -3885,6 +3974,71 @@ impl App {
             });
             let _ = tx.send(DlMsg::Done(result));
         });
+    }
+
+    fn start_demucs_install(&mut self) {
+        if self.demucs_rx.is_some() || self.has_demucs {
+            return;
+        }
+        let (tx, rx) = channel::<Result<(), String>>();
+        self.demucs_rx = Some(rx);
+        let id = self.notify(
+            "Instalando Demucs…",
+            "pip install --user demucs (puede tardar varios minutos)".to_string(),
+            NoticeKind::Info,
+            None,
+        );
+        self.demucs_notice = Some(id);
+        std::thread::spawn(move || {
+            let res = sincro::system::install_demucs();
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_demucs(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.demucs_rx.take() else { return };
+        match rx.try_recv() {
+            Ok(Ok(())) => {
+                self.demucs_cmd = sincro::system::demucs_command();
+                self.has_demucs = !self.demucs_cmd.is_empty();
+                self.status = if self.has_demucs {
+                    "Demucs instalado ✓".to_string()
+                } else {
+                    "Demucs se instaló pero no se encontró en el PATH; reiniciá la app".to_string()
+                };
+                if let Some(id) = self.demucs_notice.take() {
+                    let (t, k) = if self.has_demucs {
+                        ("Demucs instalado".to_string(), NoticeKind::Ok)
+                    } else {
+                        (
+                            "Demucs instalado — reiniciá la app para detectarlo".to_string(),
+                            NoticeKind::Warn,
+                        )
+                    };
+                    self.update_notice(id, Some(t), None, Some(k), Some(None), Some(false));
+                }
+            }
+            Ok(Err(err)) => {
+                self.status = format!("No se pudo instalar Demucs: {err}");
+                if let Some(id) = self.demucs_notice.take() {
+                    self.update_notice(
+                        id,
+                        Some("Error instalando Demucs".to_string()),
+                        Some(err),
+                        Some(NoticeKind::Error),
+                        Some(None),
+                        Some(false),
+                    );
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.demucs_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.demucs_rx = None;
+            }
+        }
     }
 
     fn poll_downloads(&mut self, ctx: &egui::Context) {
@@ -4214,6 +4368,7 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(150));
             }
         }
+        self.poll_demucs(&ctx);
         self.poll_downloads(&ctx);
         self.poll_worker(&ctx);
 
@@ -4409,28 +4564,7 @@ impl eframe::App for App {
                             Color32::from_rgba_unmultiplied(124, 108, 246, 44),
                         );
                     }
-                    if !self.notices.is_empty() {
-                        let active = self.notices.iter().find(|n| n.active).map(|n| {
-                            match n.progress {
-                                Some(p) => format!("⬇ {} {:.0}%", n.title.replace("Descargando modelo ", "modelo "), p * 100.0),
-                                None => format!("⬇ {}", n.title),
-                            }
-                        });
-                        let label = active
-                            .unwrap_or_else(|| format!("Notificaciones ({})", self.notices.len()));
-                        let btn = ui.add(
-                            egui::Button::new(RichText::new(label).size(10.5).color(muted()))
-                                .fill(glass(transparent, 20, 25, 42, 210))
-                                .stroke(Stroke::new(1.0, border()))
-                                .corner_radius(CornerRadius::same(11))
-                                .min_size(egui::vec2(0.0, 22.0)),
-                        );
-                        if btn.clicked() {
-                            self.notices_open = !self.notices_open;
-                        }
-                        ui.add_space(6.0);
-                    }
-                    let avail = (ui.available_width() - 100.0).max(0.0);
+                    let avail = (ui.available_width() - 136.0).max(0.0);
                     let (_, drag) =
                         ui.allocate_exact_size(egui::vec2(avail, 22.0), Sense::click_and_drag());
                     if drag.drag_started() {
@@ -4441,6 +4575,46 @@ impl eframe::App for App {
                         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                     }
 
+                    // Campana de notificaciones (a la izquierda de minimizar).
+                    let active = self.notices.iter().find(|n| n.active).map(|n| {
+                        match n.progress {
+                            Some(p) => format!(
+                                "{} {:.0}%",
+                                n.title,
+                                p * 100.0
+                            ),
+                            None => n.title.clone(),
+                        }
+                    });
+                    let bell_tip = match &active {
+                        Some(t) => format!("Notificaciones · {t}"),
+                        None if !self.notices.is_empty() => {
+                            format!("Notificaciones ({})", self.notices.len())
+                        }
+                        None => "Notificaciones".to_string(),
+                    };
+                    let bell = ui.add(
+                        egui::Button::new(RichText::new("🔔").size(13.0).color(if self.notices.is_empty() {
+                            dim()
+                        } else {
+                            text()
+                        }))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(egui::vec2(30.0, 26.0)),
+                    );
+                    if !self.notices.is_empty() || active.is_some() {
+                        let dot_col = if active.is_some() { accent() } else { WARN };
+                        ui.painter().circle_filled(
+                            egui::pos2(bell.rect.right() - 7.0, bell.rect.top() + 6.0),
+                            3.0,
+                            dot_col,
+                        );
+                    }
+                    if bell.on_hover_text(bell_tip).clicked() {
+                        self.notices_open = !self.notices_open;
+                    }
                     if window_button(ui, "—", false) {
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                     }
